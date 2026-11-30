@@ -4216,9 +4216,14 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
             return false;
         }
         // Mask to physical like the shader - the guest may use a mirror window.
-        vfetch_addresses[vfetch_current_queued] =
-            xenos::CpuToGpu(vfetch_constant.address << 2) >> 2;
-        vfetch_sizes[vfetch_current_queued++] = vfetch_constant.size;
+        uint32_t vfetch_start = xenos::CpuToGpu(vfetch_constant.address << 2);
+        uint32_t vfetch_length = vfetch_constant.size << 2;
+        draw_util::GetVertexFetchReadRange(
+            regs, *vertex_shader,
+            primitive_processing_result.host_vertex_shader_type, vfetch_index,
+            vfetch_start, vfetch_length);
+        vfetch_addresses[vfetch_current_queued] = vfetch_start >> 2;
+        vfetch_sizes[vfetch_current_queued++] = vfetch_length >> 2;
       }
     }
 
@@ -6693,8 +6698,9 @@ void VulkanCommandProcessor::UpdateSystemConstantValues(
     system_constants_.param_gen_window_offset[i] = param_gen_window_offset[i];
   }
 
-  // Tessellation constants. The factor range has 1.0 added per Xbox 360 docs.
-  // fractional_even partitioning needs a minimum of 2.0.
+  // Tessellation constants, and the vertex index clamp. The factor range has
+  // 1.0 added per Xbox 360 docs. fractional_even partitioning needs a minimum
+  // of 2.0.
   {
     float tess_min = regs.Get<float>(XE_GPU_REG_VGT_HOS_MIN_TESS_LEVEL) + 1.0f;
     float tess_max = regs.Get<float>(XE_GPU_REG_VGT_HOS_MAX_TESS_LEVEL) + 1.0f;
@@ -6705,18 +6711,16 @@ void VulkanCommandProcessor::UpdateSystemConstantValues(
     uint32_t tess_vie = static_cast<uint32_t>(
         primitive_processing_result.host_shader_index_endian);
     uint32_t tess_vio = regs[XE_GPU_REG_VGT_INDX_OFFSET];
-    uint32_t tess_vmin = regs[XE_GPU_REG_VGT_MIN_VTX_INDX];
-    uint32_t tess_vmax = regs[XE_GPU_REG_VGT_MAX_VTX_INDX];
+    uint32_t tess_vmin = regs.Get<reg::VGT_MIN_VTX_INDX>().min_indx;
+    uint32_t tess_vmax = regs.Get<reg::VGT_MAX_VTX_INDX>().max_indx;
     dirty |= system_constants_.tessellation_vertex_index_endian != tess_vie;
     dirty |= system_constants_.tessellation_vertex_index_offset != tess_vio;
-    dirty |=
-        system_constants_.tessellation_vertex_index_min_max[0] != tess_vmin;
-    dirty |=
-        system_constants_.tessellation_vertex_index_min_max[1] != tess_vmax;
+    dirty |= system_constants_.vertex_index_min_max[0] != tess_vmin;
+    dirty |= system_constants_.vertex_index_min_max[1] != tess_vmax;
     system_constants_.tessellation_vertex_index_endian = tess_vie;
     system_constants_.tessellation_vertex_index_offset = tess_vio;
-    system_constants_.tessellation_vertex_index_min_max[0] = tess_vmin;
-    system_constants_.tessellation_vertex_index_min_max[1] = tess_vmax;
+    system_constants_.vertex_index_min_max[0] = tess_vmin;
+    system_constants_.vertex_index_min_max[1] = tess_vmax;
   }
 
   // Point size, and the NDC size of a guest pixel, which the line geometry

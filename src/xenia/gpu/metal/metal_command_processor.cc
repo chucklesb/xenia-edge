@@ -3107,7 +3107,9 @@ bool MetalCommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
 }
 
 bool MetalCommandProcessor::RequestDrawSharedMemoryRanges(
-    const Shader& vertex_shader, const RegisterFile& regs) {
+    const Shader& vertex_shader,
+    Shader::HostVertexShaderType host_vertex_shader_type,
+    const RegisterFile& regs) {
   SCOPE_profile_cpu_f("gpu");
   if (!shared_memory_) {
     return true;
@@ -3150,6 +3152,9 @@ bool MetalCommandProcessor::RequestDrawSharedMemoryRanges(
             vfetch_index, buffer_offset, buffer_length);
         return false;
       }
+      draw_util::GetVertexFetchReadRange(regs, vertex_shader,
+                                         host_vertex_shader_type, vfetch_index,
+                                         buffer_offset, buffer_length);
       if (!shared_memory_->RequestRange(buffer_offset, buffer_length)) {
         XELOGE(
             "Metal: Failed to request vertex buffer at 0x{:08X} (size {}) in "
@@ -3702,7 +3707,9 @@ bool MetalCommandProcessor::IssueDrawMsl(
     return true;
   }
 
-  if (!RequestDrawSharedMemoryRanges(*msl_vertex_shader, regs)) {
+  if (!RequestDrawSharedMemoryRanges(
+          *msl_vertex_shader,
+          primitive_processing_result.host_vertex_shader_type, regs)) {
     return false;
   }
 
@@ -4986,7 +4993,9 @@ bool MetalCommandProcessor::IssueDrawDxil(
     return true;
   }
 
-  if (!RequestDrawSharedMemoryRanges(*dxil_vertex_shader, regs)) {
+  if (!RequestDrawSharedMemoryRanges(
+          *dxil_vertex_shader,
+          primitive_processing_result.host_vertex_shader_type, regs)) {
     return false;
   }
 
@@ -7152,10 +7161,10 @@ void MetalCommandProcessor::UpdateSpirvSystemConstantValues(
       static_cast<uint32_t>(index_endian);
   spirv_system_constants_.tessellation_vertex_index_offset =
       regs[XE_GPU_REG_VGT_INDX_OFFSET];
-  spirv_system_constants_.tessellation_vertex_index_min_max[0] =
-      regs[XE_GPU_REG_VGT_MIN_VTX_INDX];
-  spirv_system_constants_.tessellation_vertex_index_min_max[1] =
-      regs[XE_GPU_REG_VGT_MAX_VTX_INDX];
+  spirv_system_constants_.vertex_index_min_max[0] =
+      regs.Get<reg::VGT_MIN_VTX_INDX>().min_indx;
+  spirv_system_constants_.vertex_index_min_max[1] =
+      regs.Get<reg::VGT_MAX_VTX_INDX>().max_indx;
 
   // The system constants version bump covers clip planes and tessellation,
   // which live in the same struct.

@@ -134,14 +134,13 @@ DEFINE_bool(
 
 DEFINE_bool(
     precise_interpolation, true,
-    "Manually interpolate pixel shader inputs with barycentric coordinates to "
-    "exactly match the guest and avoid hardware interpolation precision "
-    "differences. Fixes noise artifacts in games like Perfect Dark and Tenchu "
-    "Z "
-    "that do exact equality comparisons on interpolated values. Requires "
-    "fragment shader barycentric support (VK_KHR_fragment_shader_barycentric "
-    "on "
-    "Vulkan, SV_Barycentrics on Direct3D 12).",
+    "NVIDIA GPUs only. Avoid hardware interpolation precision differences in "
+    "pixel shader inputs. Fixes noise artifacts in games like Perfect Dark and "
+    "Tenchu Z that do exact equality comparisons on interpolated values. "
+    "Interpolates manually with fragment shader barycentrics "
+    "(VK_KHR_fragment_shader_barycentric on Vulkan, SV_Barycentrics on "
+    "Direct3D 12) where supported, otherwise a geometry shader makes values "
+    "that are equal at every vertex exact.",
     "GPU");
 
 namespace xe {
@@ -221,8 +220,10 @@ CommandProcessor::CommandProcessor(GraphicsSystem* graphics_system,
       trace_writer_(graphics_system->memory()->physical_membase()),
       worker_running_(true),
       write_ptr_index_event_(xe::threading::Event::CreateAutoResetEvent(false)),
-      write_ptr_index_(0) {
+      write_ptr_index_(0),
+      wait_reg_mem_event_(xe::threading::Event::CreateAutoResetEvent(false)) {
   assert_not_null(write_ptr_index_event_);
+  assert_not_null(wait_reg_mem_event_);
   // Parse and cache ZPD mode once.
   cached_zpd_mode_ = ParseZPDMode();
 }
@@ -275,6 +276,7 @@ void CommandProcessor::Shutdown() {
 
   worker_running_ = false;
   write_ptr_index_event_->Set();
+  wait_reg_mem_event_->Set();
   worker_thread_->Wait(0, 0, 0, nullptr);
   worker_thread_.reset();
 }

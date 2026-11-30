@@ -17,6 +17,7 @@
 #include <utility>
 #include <vector>
 
+#include "xenia/base/math.h"
 #include "xenia/base/platform.h"
 #include "xenia/gpu/gpu_flags.h"
 #include "xenia/gpu/shader_translator.h"
@@ -43,7 +44,7 @@ class SpirvShaderTranslator : public ShaderTranslator {
     // version number! Backends add it to their dated
     // PipelineDescription::kVersion, so bumping either one is enough. Only
     // ever raise it, a reverted layout change needs another bump.
-    static constexpr uint32_t kVersion = 23;
+    static constexpr uint32_t kVersion = 24;
 
     enum class DepthStencilMode : uint32_t {
       kNoModifiers,
@@ -438,7 +439,9 @@ class SpirvShaderTranslator : public ShaderTranslator {
     float tessellation_padding0[2];
     uint32_t tessellation_vertex_index_endian;
     uint32_t tessellation_vertex_index_offset;
-    uint32_t tessellation_vertex_index_min_max[2];
+    // VGT_MIN_VTX_INDX and VGT_MAX_VTX_INDX, the vertex index clamp of vertex
+    // and hull shaders.
+    uint32_t vertex_index_min_max[2];
 
     // Ucode interpreter VS placeholder. Guest VS ucode location in shared
     // memory as a dword address, and its control-flow instruction count. Zero
@@ -467,15 +470,17 @@ class SpirvShaderTranslator : public ShaderTranslator {
     uint32_t param_gen_window_offset_padding[2];
   };
 
-  // xenos_draw.glsli reads these tessellation fields from the system constants
-  // UBO at these fixed std140 offsets. Keep them in sync.
-  static_assert(
-      offsetof(SystemConstants, tessellation_factor_range) == 512 &&
-          offsetof(SystemConstants, tessellation_vertex_index_endian) == 528 &&
-          offsetof(SystemConstants, tessellation_vertex_index_offset) == 532 &&
-          offsetof(SystemConstants, tessellation_vertex_index_min_max) == 536,
-      "Keep xenos_draw.glsli tessellation offsets in sync with "
-      "SystemConstants");
+  // xenos_draw.glsli reads these fields from the system constants UBO at these
+  // fixed std140 offsets, and ucode_interpreter.vs.slang the vertex index
+  // range. Keep them in sync.
+  static_assert(offsetof(SystemConstants, tessellation_factor_range) == 512 &&
+                    offsetof(SystemConstants,
+                             tessellation_vertex_index_endian) == 528 &&
+                    offsetof(SystemConstants,
+                             tessellation_vertex_index_offset) == 532 &&
+                    offsetof(SystemConstants, vertex_index_min_max) == 536,
+                "Keep xenos_draw.glsli tessellation offsets in sync with "
+                "SystemConstants");
 
   enum ConstantBuffer : uint32_t {
     kConstantBufferSystem,
@@ -570,6 +575,9 @@ class SpirvShaderTranslator : public ShaderTranslator {
     bool demote_to_helper_invocation;
 
     bool fragment_shader_barycentric;
+    // The most interpolators the backend's geometry shader passes for precise
+    // interpolation without barycentrics, 0 if it has no geometry shaders.
+    uint32_t max_geometry_shader_interpolators = 0;
 
     bool allow_float_contraction = false;
   };
@@ -602,6 +610,18 @@ class SpirvShaderTranslator : public ShaderTranslator {
   // Feature set the translator emits for, so host helper shaders (e.g. the
   // built-in geometry shader) can match the SPIR-V version and float controls.
   const Features& features() const { return features_; }
+
+  // Precise interpolation without barycentrics, where the geometry shader
+  // passes the first vertex's interpolators and which of their components are
+  // equal at every vertex, for the pixel shader to use instead of the
+  // hardware's interpolation.
+  bool UsesPreciseInterpolationGeometryShader(
+      uint32_t interpolator_mask) const {
+    uint32_t interpolator_count = xe::bit_count(interpolator_mask);
+    return precise_interpolation_ && !features_.fragment_shader_barycentric &&
+           interpolator_count &&
+           interpolator_count <= features_.max_geometry_shader_interpolators;
+  }
 
   static constexpr uint32_t GetSharedMemoryStorageBufferCountLog2(
       uint32_t max_storage_buffer_range) {
@@ -844,6 +864,10 @@ class SpirvShaderTranslator : public ShaderTranslator {
   void ResetUcodeInvocationStateInMain();
   void ResetVertexShaderInvocationStateInMain();
   void WriteVertexIndexToRegister0(spv::Id vertex_index);
+  // Wraps the index with the offset already added to 24 bits and clamps it to
+  // VGT_MIN_VTX_INDX and VGT_MAX_VTX_INDX, as the vertex grouper does. Takes
+  // and returns an int.
+  spv::Id ClampVertexIndex(spv::Id vertex_index);
 
   void StartFragmentShaderBeforeMain();
   void StartFragmentShaderInMain();
@@ -1324,7 +1348,7 @@ class SpirvShaderTranslator : public ShaderTranslator {
     kSystemConstantTessellationFactorRange,
     kSystemConstantTessellationVertexIndexEndian,
     kSystemConstantTessellationVertexIndexOffset,
-    kSystemConstantTessellationVertexIndexMinMax,
+    kSystemConstantVertexIndexMinMax,
     kSystemConstantInterpreterUcodeBaseDwords,
     kSystemConstantInterpreterCfInstrCount,
     kSystemConstantTextureIntegerScaleBits,
@@ -1371,6 +1395,13 @@ class SpirvShaderTranslator : public ShaderTranslator {
   // fragment_shader_barycentric is enabled). Stores the array variable
   // (float4[3]) for each interpolator.
   std::array<spv::Id, xenos::kMaxInterpolators> input_interpolators_per_vertex_;
+
+  // PS, the geometry shader's precise interpolation inputs, the first vertex's
+  // interpolators (float4) and which components are equal (uint2, 4 bits per
+  // interpolator in mask order).
+  std::array<spv::Id, xenos::kMaxInterpolators>
+      input_interpolators_first_vertex_;
+  spv::Id input_interpolators_equal_;
 
   // VS output or PS input, only the ones that are needed (spv::NoResult for the
   // unneeded interpolators), indexed by the guest interpolator index - float4.
