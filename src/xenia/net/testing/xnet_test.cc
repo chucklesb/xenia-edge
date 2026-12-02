@@ -24,6 +24,7 @@
 #include <thread>
 #include <vector>
 
+#include "xenia/net/testing/test_lan.h"
 #include "xenia/net/xnet.h"
 #include "xenia/net/xnet_tcp.h"
 
@@ -33,170 +34,6 @@
 namespace xe::net::secure::test {
 namespace {
 
-struct Wire {
-  std::mutex mutex;
-  std::condition_variable changed;
-  std::deque<std::vector<uint8_t>> frames[2];
-};
-
-class TestTransport : public PacketTransport {
- public:
-  TestTransport(std::shared_ptr<Wire> wire, unsigned side)
-      : wire_(std::move(wire)), side_(side) {}
-
-  Mac identity() const override {
-    return {2, 17, 34, 51, 68, uint8_t(side_ + 1)};
-  }
-  uint32_t mtu() const override { return 1500; }
-  bool healthy() const override { return healthy_; }
-
-  void Disconnect() {
-    healthy_ = false;
-    wire_->changed.notify_all();
-  }
-
-  // Delivers every frame sent from now on twice.
-  void Duplicate() { duplicate_ = true; }
-
-  // Receives from now on ignore their timeout, only a frame, Wake() or
-  // Disconnect() ends them.
-  void Stall() { stall_ = true; }
-  int stalled() const { return stalled_; }
-
-  // Sends wait from now on until Release() so frames pile up in the System
-  // Link meanwhile.
-  void Hold() {
-    std::lock_guard lock(wire_->mutex);
-    hold_ = true;
-  }
-  void Release() {
-    {
-      std::lock_guard lock(wire_->mutex);
-      hold_ = false;
-    }
-    wire_->changed.notify_all();
-  }
-  int held() const { return held_; }
-
-  void Wake() override {
-    {
-      std::lock_guard lock(wire_->mutex);
-      woken_ = true;
-    }
-    wire_->changed.notify_all();
-  }
-
-  int Send(std::span<const uint8_t> bytes) override {
-    std::unique_lock lock(wire_->mutex);
-    if (hold_) {
-      ++held_;
-      wire_->changed.wait(lock, [&] { return !hold_ || !healthy_; });
-    }
-    for (int i = duplicate_ ? 2 : 1; i; --i) {
-      wire_->frames[1 - side_].emplace_back(bytes.begin(), bytes.end());
-    }
-    sent_.emplace_back(bytes.begin(), bytes.end());
-    wire_->changed.notify_all();
-    return static_cast<int>(bytes.size());
-  }
-
-  // Every frame this side sent.
-  std::vector<std::vector<uint8_t>> Sent() const {
-    std::lock_guard lock(wire_->mutex);
-    return sent_;
-  }
-
-  bool SetPort(uint16_t port) override {
-    std::lock_guard lock(wire_->mutex);
-    ports_.push_back(port);
-    return true;
-  }
-  // Every port SetPort moved to.
-  std::vector<uint16_t> Ports() const {
-    std::lock_guard lock(wire_->mutex);
-    return ports_;
-  }
-
-  // Delivers |frame| to this side as if it came over the wire.
-  void Inject(std::vector<uint8_t> frame) {
-    {
-      std::lock_guard lock(wire_->mutex);
-      wire_->frames[side_].push_back(std::move(frame));
-    }
-    wire_->changed.notify_all();
-  }
-
-  bool Receive(std::vector<uint8_t>& bytes, uint32_t timeout_ms) override {
-    std::unique_lock lock(wire_->mutex);
-    auto ready = [&] {
-      return !healthy_ || woken_ || !wire_->frames[side_].empty();
-    };
-    if (stall_) {
-      ++stalled_;
-      wire_->changed.wait(lock, ready);
-    } else {
-      wire_->changed.wait_for(lock, std::chrono::milliseconds(timeout_ms),
-                              ready);
-    }
-    woken_ = false;
-    if (!healthy_ || wire_->frames[side_].empty()) {
-      return false;
-    }
-    bytes = std::move(wire_->frames[side_].front());
-    wire_->frames[side_].pop_front();
-    return true;
-  }
-
- private:
-  std::shared_ptr<Wire> wire_;
-  unsigned side_;
-  std::atomic<bool> healthy_{true};
-  std::atomic<bool> duplicate_{false};
-  std::atomic<bool> stall_{false};
-  std::atomic<int> stalled_{0};
-  std::atomic<int> held_{0};
-  // Guarded by the wire's mutex.
-  bool woken_ = false;
-  bool hold_ = false;
-  std::vector<std::vector<uint8_t>> sent_;
-  std::vector<uint16_t> ports_;
-};
-
-struct Pair {
-  std::shared_ptr<Wire> wire = std::make_shared<Wire>();
-  KeyId id{1, 3, 5, 7, 9, 11, 13, 15};
-  Key key{2, 4, 6, 8, 10, 12, 14, 16};
-  ProtectionKeys broadcast;
-  std::shared_ptr<TestTransport> transports[2];
-  std::unique_ptr<XNet> a, b;
-
-  Pair() {
-    auto derived = DeriveBroadcast(key, [&](auto input, auto& digest) {
-      digest = HmacSha1(key, {input});
-      return true;
-    });
-    REQUIRE(derived);
-    broadcast = *derived;
-    a = Make(0, broadcast);
-    b = Make(1, broadcast);
-    REQUIRE(a->RegisterKey(id, key) == 0);
-    REQUIRE(b->RegisterKey(id, key) == 0);
-  }
-
-  std::unique_ptr<XNet> Make(unsigned side, const ProtectionKeys& broadcast,
-                             const Metadata& metadata = {}) {
-    auto transport = std::make_shared<TestTransport>(wire, side);
-    transports[side] = transport;
-    AssociationConfig association;
-    association.broadcast = broadcast;
-    association.metadata = metadata;
-    association.mtu = transport->mtu();
-    // Documentation range addresses.
-    return std::make_unique<XNet>(0xC0000201 + side, transport,
-                                  std::move(association));
-  }
-};
-
 std::unique_ptr<XNetPort> Bind(XNet& xnet, uint16_t port, bool vdp) {
   uint32_t error = 0;
   auto bound = xnet.Bind(port, vdp, error);
@@ -204,16 +41,14 @@ std::unique_ptr<XNetPort> Bind(XNet& xnet, uint16_t port, bool vdp) {
   return bound;
 }
 
-bool WaitFor(const std::function<bool()>& condition) {
-  const auto deadline =
-      std::chrono::steady_clock::now() + std::chrono::seconds(5);
-  while (!condition()) {
-    if (std::chrono::steady_clock::now() >= deadline) {
-      return false;
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-  }
-  return true;
+// Takes both sides of |pair| online with a new online key.
+void GoOnline(Pair& pair, KeyId& id, Key& key) {
+  XNet::CreateOnlineKey(id, key);
+  REQUIRE(OnlineKeyId(id));
+  REQUIRE(pair.a->RegisterKey(id, key) == 0);
+  REQUIRE(pair.b->RegisterKey(id, key) == 0);
+  pair.a->SetOnline(true);
+  pair.b->SetOnline(true);
 }
 
 bool Ready(XNetPort& port) {
@@ -263,6 +98,23 @@ bool SendAll(XNetStream& stream, std::span<const uint8_t> data) {
     data = data.subspan(sent);
   }
   return true;
+}
+
+// The key exchange records both sides sent.
+size_t Exchanges(const Pair& pair) {
+  size_t count = 0;
+  for (const auto& transport : pair.transports) {
+    for (const auto& wire : transport->Sent()) {
+      const auto frame = DecodeFrame(wire);
+      if (frame && frame->payload.size() >= 6 &&
+          std::all_of(frame->payload.begin(), frame->payload.begin() + 4,
+                      [](uint8_t byte) { return byte == 0; }) &&
+          frame->payload[4] <= 1 && frame->payload[5] == 0x58) {
+        ++count;
+      }
+    }
+  }
+  return count;
 }
 
 std::vector<uint8_t> Pattern(size_t size, uint8_t seed) {
@@ -717,16 +569,12 @@ TEST_CASE("XNet QoS lookups give up on hosts that do not answer",
   auto absent = pair.a->identity();
   absent[kEnetOffset + 5] ^= 0x40;
   QosResults results;
-  // Neither a host that never listened nor an online key gets an answer.
-  KeyId online = pair.id;
-  online[0] |= 0x80;
-  pair.b->QosLookup(1,
-                    {{pair.a->identity(), pair.id, pair.key},
-                     {absent, pair.id, pair.key},
-                     {pair.a->identity(), online, pair.key}},
-                    results.Done());
-  REQUIRE(WaitFor([&] { return results.Count() == 3; }));
-  for (size_t target : {0, 1, 2}) {
+  // A host that never listened gets no answer.
+  pair.b->QosLookup(
+      1, {{pair.a->identity(), pair.id, pair.key}, {absent, pair.id, pair.key}},
+      results.Done());
+  REQUIRE(WaitFor([&] { return results.Count() == 2; }));
+  for (size_t target : {0, 1}) {
     CHECK_FALSE(results.Get(target).contacted);
   }
 }
@@ -892,6 +740,16 @@ TEST_CASE("XNet registry checks key ids", "[net][xnet]") {
   CHECK(pair.a->UnregisterKey(id) == kWsaInvalid);
   id[0] = 0x20;
   CHECK(pair.a->RegisterKey(id, pair.key) == kWsaInvalid);
+  // Online peer and title server keys register on any title. Title server
+  // keys never map.
+  for (uint8_t type : {0x9F, 0xE0}) {
+    id[0] = type;
+    CHECK(pair.a->RegisterKey(id, pair.key) == 0);
+  }
+  uint32_t address;
+  CHECK(pair.a->Map(pair.b->identity(), id, address) == kWsaNoMore);
+  id[0] = 0xC0;
+  CHECK(pair.a->RegisterKey(id, pair.key) == kWsaInvalid);
 }
 
 TEST_CASE("XNet unmaps a peer that never connected", "[net][xnet]") {
@@ -974,11 +832,12 @@ TEST_CASE("XNet maps an online peer whose XNADDR changed anew", "[net][xnet]") {
   KeyId online = pair.id;
   online[0] |= 0x80;
   REQUIRE(pair.a->RegisterKey(online, pair.key) == 0);
+  pair.a->SetOnline(true);
   uint32_t address, again;
-  REQUIRE(pair.a->Map(pair.b->identity(), online, address) == 0);
-  REQUIRE(pair.a->Map(pair.b->identity(), online, again) == 0);
+  REQUIRE(pair.a->Map(pair.b->online_identity(), online, address) == 0);
+  REQUIRE(pair.a->Map(pair.b->online_identity(), online, again) == 0);
   CHECK(again == address);
-  auto changed = pair.b->identity();
+  auto changed = pair.b->online_identity();
   changed[4] ^= 1;
   REQUIRE(pair.a->Map(changed, online, again) == 0);
   CHECK(again != address);
@@ -988,6 +847,173 @@ TEST_CASE("XNet maps an online peer whose XNADDR changed anew", "[net][xnet]") {
   REQUIRE(pair.a->Reverse(again, peer, id) == 0);
   CHECK(peer == changed);
   CHECK(pair.a->peers().size() == 1);
+}
+
+TEST_CASE("XNet builds the online XNADDR", "[net][xnet][online]") {
+  Pair pair;
+  const auto& offline = pair.a->identity();
+  const auto& online = pair.a->online_identity();
+  // ina and inaOnline name one address, wPortOnline is port 3074.
+  CHECK(std::equal(offline.begin(), offline.begin() + 4, online.begin()));
+  CHECK(std::equal(offline.begin(), offline.begin() + 4, online.begin() + 4));
+  CHECK(online[8] == kSystemLinkPort >> 8);
+  CHECK(online[9] == (kSystemLinkPort & 0xFF));
+  CHECK(std::equal(offline.begin() + kEnetOffset,
+                   offline.begin() + kEnetOffset + 6,
+                   online.begin() + kEnetOffset));
+  // SGADDR holds the machine id, little endian, and the platform.
+  uint64_t machine = 0;
+  for (size_t i = 0; i < 8; ++i) {
+    machine |= uint64_t(online[24 + i]) << (8 * i);
+  }
+  CHECK(machine == XNet::MachineId(offline));
+  CHECK(online[32] == offline[32]);
+  CHECK(pair.b->online_identity() != online);
+}
+
+TEST_CASE("XNet names this console by the online XNADDR while online",
+          "[net][xnet][online]") {
+  Pair pair;
+  Address self;
+  KeyId id;
+  REQUIRE(pair.a->Reverse(0x7F000001, self, id) == 0);
+  CHECK(self == pair.a->identity());
+  pair.a->SetOnline(true);
+  REQUIRE(pair.a->Reverse(0x7F000001, self, id) == 0);
+  CHECK(self == pair.a->online_identity());
+  // System Link peers learn it too.
+  uint32_t to_b;
+  REQUIRE(pair.a->Map(pair.b->identity(), pair.id, to_b) == 0);
+  auto tx = Bind(*pair.a, 1001, false);
+  auto rx = Bind(*pair.b, 1001, false);
+  REQUIRE(tx);
+  REQUIRE(rx);
+  uint32_t error = 0;
+  REQUIRE(tx->Send({to_b, 1001}, std::vector<uint8_t>{1}, error) == 1);
+  REQUIRE(Ready(*rx));
+  const auto peers = pair.b->peers();
+  REQUIRE(peers.size() == 1);
+  CHECK(peers[0].address == pair.a->online_identity());
+}
+
+TEST_CASE("XNet connects online peers with the session key alone",
+          "[net][xnet][online]") {
+  Pair pair;
+  // Another title's broadcast keys, which System Link keys can't get past.
+  auto other = pair.broadcast;
+  other.authentication[0] ^= 1;
+  pair.b = pair.Make(1, other);
+  KeyId id;
+  Key key;
+  GoOnline(pair, id, key);
+  auto tx = Bind(*pair.a, 1001, false);
+  auto rx = Bind(*pair.b, 1001, false);
+  REQUIRE(tx);
+  REQUIRE(rx);
+  uint32_t address;
+  REQUIRE(pair.a->Map(pair.b->online_identity(), id, address) == 0);
+  REQUIRE(pair.a->Connect(address) == 0);
+  const std::vector<uint8_t> data{1, 2, 3, 4};
+  const int data_size = static_cast<int>(data.size());
+  uint32_t error = 0;
+  REQUIRE(tx->Send({address, 1001}, data, error) == data_size);
+  REQUIRE(Ready(*rx));
+  std::array<uint8_t, 16> buffer{};
+  Endpoint source;
+  REQUIRE(rx->Receive(buffer, false, source, 0, error) == data_size);
+  CHECK(std::equal(data.begin(), data.end(), buffer.begin()));
+  CHECK(pair.a->ConnectStatus(address) == 2);
+  Address peer;
+  KeyId peer_id;
+  REQUIRE(pair.b->Reverse(source.address, peer, peer_id) == 0);
+  CHECK(peer == pair.a->online_identity());
+  CHECK(peer_id == id);
+}
+
+TEST_CASE("XNet keeps online peers apart while offline",
+          "[net][xnet][online]") {
+  Pair pair;
+  KeyId id;
+  Key key;
+  XNet::CreateOnlineKey(id, key);
+  REQUIRE(pair.a->RegisterKey(id, key) == 0);
+  REQUIRE(pair.b->RegisterKey(id, key) == 0);
+  uint32_t address;
+  CHECK(pair.a->Map(pair.b->online_identity(), id, address) ==
+        kWsaAddressNotAvailable);
+  pair.a->SetOnline(true);
+  CHECK(pair.a->online());
+  CHECK_FALSE(pair.b->online());
+  // An online peer needs an online address.
+  auto bare = pair.b->online_identity();
+  std::fill_n(bare.begin() + 4, 4, 0);
+  CHECK(pair.a->Map(bare, id, address) == kWsaInvalid);
+  REQUIRE(pair.a->Map(pair.b->online_identity(), id, address) == 0);
+  auto tx = Bind(*pair.a, 1001, false);
+  auto rx = Bind(*pair.b, 1001, false);
+  REQUIRE(tx);
+  REQUIRE(rx);
+  const std::vector<uint8_t> data{5, 6, 7};
+  const int data_size = static_cast<int>(data.size());
+  uint32_t error = 0;
+  REQUIRE(tx->Send({address, 1001}, data, error) == data_size);
+  // The other side drops the key exchange until it goes online too.
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  CHECK_FALSE(rx->Readable());
+  CHECK(pair.a->ConnectStatus(address) == 1);
+  pair.b->SetOnline(true);
+  REQUIRE(Ready(*rx));
+  CHECK(pair.a->ConnectStatus(address) == 2);
+  REQUIRE(pair.b->peers().size() == 1);
+  uint32_t system_link;
+  REQUIRE(pair.a->Map(pair.b->identity(), pair.id, system_link) == 0);
+  REQUIRE(tx->Send({system_link, 1001}, data, error) == data_size);
+  REQUIRE(WaitFor([&] { return pair.b->peers().size() == 2; }));
+  REQUIRE(pair.a->ConnectStatus(system_link) == 2);
+  // Going offline retires the online peers here and there and only those.
+  pair.a->SetOnline(false);
+  CHECK(pair.a->ConnectStatus(address) == 3);
+  CHECK(pair.a->ConnectStatus(system_link) == 2);
+  CHECK(pair.a->peers().size() == 1);
+  CHECK(WaitFor([&] { return pair.b->peers().size() == 1; }));
+}
+
+TEST_CASE("XNet QoS lookups reach online hosts", "[net][xnet][online][qos]") {
+  Pair pair;
+  KeyId id;
+  Key key;
+  GoOnline(pair, id, key);
+  const std::vector<uint8_t> data{4, 3, 2, 1};
+  REQUIRE(pair.a->QosListen(id, kQosListenEnable | kQosListenSetData, data) ==
+          0);
+  const QosTarget host{pair.a->online_identity(), id, key};
+  QosResults results;
+  pair.b->QosLookup(1, {host}, results.Done());
+  REQUIRE(WaitFor([&] { return results.Count() == 1; }));
+  CHECK(results.Get(0).contacted);
+  CHECK(results.Get(0).data == data);
+  // Neither does an offline host answer nor an offline console ask.
+  pair.a->SetOnline(false);
+  QosResults offline;
+  pair.b->QosLookup(2, {host}, offline.Done());
+  REQUIRE(WaitFor([&] { return offline.Count() == 1; }));
+  CHECK_FALSE(offline.Get(0).contacted);
+  pair.a->SetOnline(true);
+  pair.b->SetOnline(false);
+  QosResults asking;
+  pair.b->QosLookup(3, {host}, asking.Done());
+  REQUIRE(WaitFor([&] { return asking.Count() == 1; }));
+  CHECK_FALSE(asking.Get(0).contacted);
+  // A lookup still under way when this console goes offline ends unanswered.
+  pair.b->SetOnline(true);
+  pair.transports[0]->Hold();
+  QosResults pending;
+  pair.b->QosLookup(4, {host}, pending.Done());
+  REQUIRE(WaitFor([&] { return pair.transports[0]->held() > 0; }));
+  pair.b->SetOnline(false);
+  pair.transports[0]->Release();
+  REQUIRE(WaitFor([&] { return pending.Count() == 1; }));
+  CHECK_FALSE(pending.Get(0).contacted);
 }
 
 TEST_CASE("XNet maps a peer that started over anew", "[net][xnet]") {
@@ -1198,6 +1224,145 @@ TEST_CASE("XNet socket options store a short value as one byte",
   StoreSocketOptionValue(bool_byte.data(), optlen, 1);
   CHECK(optlen == 1);
   CHECK(bool_byte == std::array<uint8_t, 4>{0x01, 0xCD, 0xCD, 0xCD});
+}
+
+TEST_CASE("XNet replaces keys without ending what they carry", "[net][xnet]") {
+  Pair pair;
+  auto tx = Bind(*pair.a, 1001, false);
+  auto rx = Bind(*pair.b, 1001, false);
+  REQUIRE(tx);
+  REQUIRE(rx);
+  auto listener = Listen(*pair.b, 1003);
+  uint32_t address;
+  REQUIRE(pair.a->Map(pair.b->identity(), pair.id, address) == 0);
+  auto client = Stream(*pair.a);
+  REQUIRE(client->Connect({address, 1003}, kWait) == 0);
+  Endpoint source;
+  uint32_t error = 0;
+  auto accepted = listener->Accept(source, kWait, error);
+  REQUIRE(accepted);
+  REQUIRE(pair.a->QosListen(pair.id, kQosListenEnable, {}) == 0);
+  const size_t exchanges = Exchanges(pair);
+  REQUIRE(exchanges);
+
+  KeyId id;
+  Key key;
+  XNet::CreateSystemLinkKey(id, key, false);
+  // Only a registered key, and not for one already there.
+  CHECK(pair.a->ReplaceKey(id, id, key) == kWsaInvalid);
+  CHECK(pair.a->ReplaceKey(pair.id, pair.id, pair.key) == kWsaAlready);
+  REQUIRE(pair.a->ReplaceKey(pair.id, id, key) == 0);
+  REQUIRE(pair.b->ReplaceKey(pair.id, id, key) == 0);
+  Key found;
+  CHECK_FALSE(pair.a->GetKey(pair.id, found));
+  CHECK(pair.a->GetKey(id, found));
+  CHECK(found == key);
+
+  // The peer keeps its address under the new key, with what it carries.
+  Address peer;
+  KeyId peer_id;
+  REQUIRE(pair.a->Reverse(address, peer, peer_id) == 0);
+  CHECK(peer_id == id);
+  const std::array<uint8_t, 3> data{1, 3, 5};
+  REQUIRE(tx->Send({address, 1001}, data, error) == 3);
+  CHECK(Ready(*rx));
+  const auto request = Pattern(3000, 4);
+  REQUIRE(SendAll(*client, request));
+  CHECK(ReceiveAll(*accepted, request.size()) == request);
+  CHECK(pair.a->peers().size() == 1);
+  // Over the associations they had.
+  CHECK(Exchanges(pair) == exchanges);
+  // Listening for QoS under the new key.
+  std::promise<QosResult> probed;
+  pair.b->QosLookup(
+      1, {{pair.a->identity(), id, key}},
+      [&](size_t, const QosResult& result) { probed.set_value(result); });
+  auto qos = probed.get_future();
+  REQUIRE(qos.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+  const auto result = qos.get();
+  CHECK(result.contacted);
+  CHECK_FALSE(result.disabled);
+  // And goes with the new key.
+  REQUIRE(pair.a->UnregisterKey(id) == 0);
+  CHECK(pair.a->peers().empty());
+}
+
+TEST_CASE("XNet moves what a key carries to a registered key", "[net][xnet]") {
+  Pair pair;
+  auto tx = Bind(*pair.a, 1001, false);
+  auto rx = Bind(*pair.b, 1001, false);
+  REQUIRE(tx);
+  REQUIRE(rx);
+  auto listener = Listen(*pair.b, 1003);
+  uint32_t address;
+  REQUIRE(pair.a->Map(pair.b->identity(), pair.id, address) == 0);
+  auto client = Stream(*pair.a);
+  REQUIRE(client->Connect({address, 1003}, kWait) == 0);
+  Endpoint source;
+  uint32_t error = 0;
+  auto accepted = listener->Accept(source, kWait, error);
+  REQUIRE(accepted);
+  REQUIRE(pair.a->QosListen(pair.id, kQosListenEnable, {}) == 0);
+  const size_t exchanges = Exchanges(pair);
+  REQUIRE(exchanges);
+
+  KeyId id;
+  Key key;
+  XNet::CreateSystemLinkKey(id, key, false);
+  // Both keys must be registered, and differ.
+  CHECK(pair.a->ReplaceKey(pair.id, id) == kWsaInvalid);
+  REQUIRE(pair.a->RegisterKey(id, key) == 0);
+  REQUIRE(pair.b->RegisterKey(id, key) == 0);
+  CHECK(pair.a->ReplaceKey(id, id) == kWsaInvalid);
+  REQUIRE(pair.a->ReplaceKey(pair.id, id) == 0);
+  REQUIRE(pair.b->ReplaceKey(pair.id, id) == 0);
+  Key found;
+  CHECK_FALSE(pair.a->GetKey(pair.id, found));
+  CHECK(pair.a->GetKey(id, found));
+  CHECK(found == key);
+
+  // The peer keeps its address under the new key, with what it carries.
+  Address peer;
+  KeyId peer_id;
+  REQUIRE(pair.a->Reverse(address, peer, peer_id) == 0);
+  CHECK(peer_id == id);
+  const std::array<uint8_t, 3> data{1, 3, 5};
+  REQUIRE(tx->Send({address, 1001}, data, error) == 3);
+  CHECK(Ready(*rx));
+  const auto request = Pattern(3000, 4);
+  REQUIRE(SendAll(*client, request));
+  CHECK(ReceiveAll(*accepted, request.size()) == request);
+  CHECK(pair.a->peers().size() == 1);
+  // Over the associations they had.
+  CHECK(Exchanges(pair) == exchanges);
+  // The new key had no QoS listener so it takes the old one.
+  QosResults results;
+  pair.b->QosLookup(1, {{pair.a->identity(), id, key}}, results.Done());
+  REQUIRE(WaitFor([&] { return results.Count() == 1; }));
+  CHECK(results.Get(0).contacted);
+  CHECK_FALSE(results.Get(0).disabled);
+  // And goes with the new key.
+  REQUIRE(pair.a->UnregisterKey(id) == 0);
+  CHECK(pair.a->peers().empty());
+}
+
+TEST_CASE("XNet keeps a registered key's QoS listener when moving onto it",
+          "[net][xnet]") {
+  Pair pair;
+  KeyId id;
+  Key key;
+  XNet::CreateSystemLinkKey(id, key, false);
+  REQUIRE(pair.a->RegisterKey(id, key) == 0);
+  const std::vector<uint8_t> old_data{1}, new_data{2};
+  REQUIRE(pair.a->QosListen(pair.id, kQosListenEnable | kQosListenSetData,
+                            old_data) == 0);
+  REQUIRE(pair.a->QosListen(id, kQosListenEnable | kQosListenSetData,
+                            new_data) == 0);
+  REQUIRE(pair.a->ReplaceKey(pair.id, id) == 0);
+  QosResults results;
+  pair.b->QosLookup(1, {{pair.a->identity(), id, key}}, results.Done());
+  REQUIRE(WaitFor([&] { return results.Count() == 1; }));
+  CHECK(results.Get(0).data == new_data);
 }
 
 TEST_CASE("XNet unregistering a key retires its peers", "[net][xnet]") {
@@ -1417,6 +1582,26 @@ TEST_CASE("XNet streams report readiness as Winsock events",
   REQUIRE(WaitFor([&] { return host_events.load() & kStreamClose; }));
   CHECK(accepted->Readable());
   CHECK(accepted->Receive(buffer, false, 0, error) == 0);
+}
+
+TEST_CASE("XNet streams wait a moment for a port to listen",
+          "[net][xnet][tcp]") {
+  for (bool loopback : {false, true}) {
+    Pair pair;
+    auto& host_link = loopback ? *pair.a : *pair.b;
+    uint32_t host;
+    REQUIRE(pair.a->Map(host_link.identity(), pair.id, host) == 0);
+    auto client = Stream(*pair.a);
+    auto connecting = std::async(std::launch::async, [&] {
+      return client->Connect({host, 1004}, kWait);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    auto listener = Listen(host_link, 1004);
+    CHECK(connecting.get() == 0);
+    Endpoint source;
+    uint32_t error = 0;
+    CHECK(listener->Accept(source, kWait, error));
+  }
 }
 
 TEST_CASE("XNet streams loop back to this console", "[net][xnet][tcp]") {

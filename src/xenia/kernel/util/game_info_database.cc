@@ -281,25 +281,40 @@ std::vector<uint32_t> GameInfoDatabase::GetMatchmakingAttributes(
 }
 
 // XLAST
-GameInfoDatabase::Query GameInfoDatabase::GetQueryData(
-    const uint32_t id) const {
-  Query query = {};
-
+std::optional<MatchmakingQuery> GameInfoDatabase::GetMatchmakingQuery(
+    uint32_t id) const {
   if (!xlast_gamedata_) {
-    return query;
+    return std::nullopt;
   }
+  return xlast_gamedata_->GetMatchmakingQuery(id);
+}
 
-  const auto xlast_query = xlast_gamedata_->GetMatchmakingQuery(id);
-  if (!xlast_query) {
-    return query;
+std::u16string GameInfoDatabase::GetRichPresenceFormat(
+    uint32_t mode, XLanguage language) const {
+  if (!xlast_gamedata_) {
+    return {};
   }
+  auto format = xlast_gamedata_->GetPresenceRawString(mode, language);
+  if (format.empty() && language != XLanguage::kEnglish) {
+    format = xlast_gamedata_->GetPresenceRawString(mode, XLanguage::kEnglish);
+  }
+  return format;
+}
 
-  query.id = id;
-  query.name = xlast_query->GetName();
-  query.input_parameters = xlast_query->GetParameters();
-  query.filters = xlast_query->GetFilters();
-  query.expected_return = xlast_query->GetReturns();
-  return query;
+std::u16string GameInfoDatabase::GetContextValueString(
+    uint32_t id, uint32_t value, XLanguage language) const {
+  if (!xlast_gamedata_) {
+    return {};
+  }
+  const auto string_id = xlast_gamedata_->GetContextStringId(id, value);
+  if (!string_id) {
+    return {};
+  }
+  auto text = xlast_gamedata_->GetLocalizedString(*string_id, language);
+  if (text.empty() && language != XLanguage::kEnglish) {
+    text = xlast_gamedata_->GetLocalizedString(*string_id, XLanguage::kEnglish);
+  }
+  return text;
 }
 
 std::vector<XLanguage> GameInfoDatabase::GetSupportedLanguages() const {

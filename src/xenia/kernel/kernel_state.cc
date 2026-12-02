@@ -21,6 +21,7 @@
 #include "xenia/kernel/title_id_utils.h"
 #include "xenia/kernel/user_module.h"
 #include "xenia/kernel/util/shim_utils.h"
+#include "xenia/kernel/xam/xam_live.h"
 #include "xenia/kernel/xam/xam_module.h"
 #include "xenia/kernel/xam/xam_state.h"
 #include "xenia/kernel/xam/xam_xnet.h"
@@ -1306,6 +1307,15 @@ std::vector<uint32_t> KernelState::GetAllThreadIDs() {
 }
 
 void KernelState::RegisterNotifyListener(XNotifyListener* listener) {
+  // Asked outside the global lock, which XNet callbacks take while holding
+  // XNet's own lock.
+  const uint32_t logon_state = (listener->mask() & kXNotifyLive)
+                                   ? xam::LogonState(this)
+                                   : xam::kLogonDisconnected;
+  // An invite accepted before the title started waits for it.
+  const auto invited = (listener->mask() & kXNotifyLive)
+                           ? xam::PendingInviteUser(this)
+                           : std::nullopt;
   auto global_lock = global_critical_region_.Acquire();
   notify_listeners_.push_back(retain_object(listener));
 
@@ -1327,11 +1337,13 @@ void KernelState::RegisterNotifyListener(XNotifyListener* listener) {
   }
   if (!has_notified_live_startup_ && listener->mask() & kXNotifyLive) {
     has_notified_live_startup_ = true;
-    // X_ONLINE_S_LOGON_DISCONNECTED
     listener->EnqueueNotification(kXNotificationLiveConnectionChanged,
-                                  0x001510F1L);
+                                  logon_state);
     listener->EnqueueNotification(kXNotificationLiveLinkStateChanged,
                                   xam::XNetEnabled());
+    if (invited) {
+      listener->EnqueueNotification(kXNotificationLiveInviteAccepted, *invited);
+    }
   }
 
   // The first music player listener starts with its state and controller,
@@ -1401,6 +1413,20 @@ void KernelState::CompleteOverlappedEx(uint32_t overlapped_ptr, X_RESULT result,
   }
 }
 
+void KernelState::PendOverlapped(uint32_t overlapped_ptr) {
+  auto ptr = memory()->TranslateVirtual(overlapped_ptr);
+  XOverlappedSetResult(ptr, X_ERROR_IO_PENDING);
+  X_HANDLE event_handle = XOverlappedGetEvent(ptr);
+  if (event_handle) {
+    auto ev = object_table()->LookupObject<XObject>(event_handle);
+
+    assert_not_null(ev);
+    if (ev && ev->type() == XObject::Type::Event) {
+      ev.get<XEvent>()->Reset();
+    }
+  }
+}
+
 void KernelState::CompleteOverlappedImmediate(uint32_t overlapped_ptr,
                                               X_RESULT result) {
   // TODO(gibbed): there are games that check 'length' of overlapped as
@@ -1459,18 +1485,8 @@ void KernelState::CompleteOverlappedDeferredEx(
     std::function<X_RESULT(uint32_t&, uint32_t&)> completion_callback,
     uint32_t overlapped_ptr, std::function<void()> pre_callback,
     std::function<void()> post_callback) {
-  auto ptr = memory()->TranslateVirtual(overlapped_ptr);
-  XOverlappedSetResult(ptr, X_ERROR_IO_PENDING);
+  PendOverlapped(overlapped_ptr);
   const X_HANDLE thread_handle = XThread::GetCurrentThreadHandle();
-  X_HANDLE event_handle = XOverlappedGetEvent(ptr);
-  if (event_handle) {
-    auto ev = object_table()->LookupObject<XObject>(event_handle);
-
-    assert_not_null(ev);
-    if (ev && ev->type() == XObject::Type::Event) {
-      ev.get<XEvent>()->Reset();
-    }
-  }
   std::lock_guard lock(dispatch_mutex_);
   dispatch_queue_.push_back([this, completion_callback, overlapped_ptr,
                              thread_handle, pre_callback, post_callback]() {

@@ -42,6 +42,7 @@ inline constexpr uint32_t kWsaShutdown = 10058;
 inline constexpr uint32_t kWsaTimedOut = 10060;
 inline constexpr uint32_t kWsaConnectionRefused = 10061;
 inline constexpr uint32_t kWsaHostUnreachable = 10065;
+inline constexpr uint32_t kWsaNoMore = 10102;
 inline constexpr uint32_t kWsaSystemNotReady = 10091;
 
 // What XNetGetConnectStatus reports for an address without a peer.
@@ -175,6 +176,30 @@ class XNetStream {
       std::function<void(uint32_t events)> callback) = 0;
 };
 
+// A protocol beside XNet's own, in records after a zero SPI that XNet doesn't
+// know. XNet calls it with XNet locked, mostly on its worker. It must not call
+// back into XNet.
+class XNetService {
+ public:
+  struct Context {
+    // The machine this console's frames come from.
+    secure::Mac machine{};
+    bool online = false;
+    uint64_t now_ms = 0;
+    // Frames to send once the call returns.
+    std::vector<secure::Frame>& outbound;
+  };
+
+  virtual ~XNetService() = default;
+  // False for a frame that isn't one of this service's records.
+  virtual bool Receive(const Context& context, const secure::Frame& frame) = 0;
+  virtual void Tick(const Context& context) = 0;
+  // XNet dropped everything it had.
+  virtual void Reset() = 0;
+  // The LAN went down for good, also before the service was added.
+  virtual void Stop() = 0;
+};
+
 // One console's XNet: its keys, the peers it mapped to secure addresses and
 // the secure associations with them, run over a packet transport. Methods are
 // thread safe. Secure addresses are opaque handles in 0.0.0.0/8 that the guest
@@ -189,11 +214,31 @@ class XNet {
 
   // This console's XNADDR.
   const secure::Address& identity() const { return identity_; }
+  // The XNADDR with the online fields filled in, which names this console
+  // while it is online.
+  const secure::Address& online_identity() const { return online_identity_; }
   static uint64_t MachineId(const secure::Address& address);
 
+  // Online peer keys only map and connect while this console is online, and
+  // while online it names itself by its online identity. Going offline retires
+  // their peers and ends lookups of online hosts. Returns whether the state
+  // changed.
+  bool SetOnline(bool online);
+  bool online() const;
+
   static void CreateSystemLinkKey(KeyId& id, Key& key, bool cross_platform);
+  // A key of the online peer type, as a Live session's host gets.
+  static void CreateOnlineKey(KeyId& id, Key& key);
   uint32_t RegisterKey(const KeyId& id, const Key& key);
   uint32_t UnregisterKey(const KeyId& id);
+  // Puts |new_id| in place of |old_id|, as a migrated session does. Its
+  // peers, associations and connections carry on under the new key.
+  uint32_t ReplaceKey(const KeyId& old_id, const KeyId& new_id,
+                      const Key& new_key);
+  // Unregisters |old_id| and moves its peers, associations and connections to
+  // |new_id|, which is registered already. Its QoS listener moves too unless
+  // |new_id| has its own.
+  uint32_t ReplaceKey(const KeyId& old_id, const KeyId& new_id);
   bool GetKey(const KeyId& id, Key& key) const;
 
   uint32_t Map(const secure::Address& address, const KeyId& id,
@@ -208,15 +253,21 @@ class XNet {
   uint32_t QosListen(const KeyId& id, uint32_t flags,
                      std::span<const uint8_t> data);
   // Asks the host of each target for the data it listens with. |done| runs
-  // once per target with XNet locked and must not call back into
-  // it. It runs before this returns for a target that isn't probed, such as
-  // this console's own address, otherwise on the worker. |tag| must not name a
-  // lookup still running.
+  // once per target with XNet locked and must not call back into it. It runs
+  // before this returns for a target that isn't probed, such as this console's
+  // own address, otherwise on the worker or in SetOnline. |tag| must not name
+  // a lookup still running.
   void QosLookup(
       uint32_t tag, std::vector<QosTarget> targets,
       std::function<void(size_t target, const QosResult& result)> done);
   // No |done| of the lookup runs after this returns.
   void CancelQos(uint32_t tag);
+
+  // Runs |service| beside XNet's own protocols until XNet is gone.
+  void AddService(std::shared_ptr<XNetService> service);
+  // The keys of the title's broadcasts.
+  const secure::ProtectionKeys& broadcast_keys() const { return broadcast_; }
+  uint32_t mtu() const { return mtu_; }
 
   // Moves cross-platform frames to UDP |port|, 3074 for 0. Without
   // cross-platform System Link it is only remembered.
@@ -243,8 +294,8 @@ class XNet {
   // once the LAN is down and with kWsaNoBuffers when the frame doesn't fit
   // the MTU or too many wait.
   uint32_t SendFrame(std::span<const uint8_t> frame);
-  // Drops every key, peer, association and QoS listener, ends every QoS lookup
-  // and closes every bound port and stream.
+  // Drops every key, peer, association and QoS listener, ends every QoS
+  // lookup, resets every service and closes every bound port and stream.
   void Reset();
 
  private:
@@ -253,6 +304,9 @@ class XNet {
   class Stream;
 
   secure::Address identity_{};
+  secure::Address online_identity_{};
+  secure::ProtectionKeys broadcast_{};
+  uint32_t mtu_ = 0;
   // Shared with the bound ports and streams, which can outlive this.
   std::shared_ptr<State> state_;
 };
