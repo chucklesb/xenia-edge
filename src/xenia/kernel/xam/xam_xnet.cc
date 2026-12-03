@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <charconv>
 #include <cstring>
 #include <deque>
 #include <iterator>
@@ -29,6 +30,7 @@
 #include "xenia/cpu/processor.h"
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/user_module.h"
+#include "xenia/kernel/xam/xam_live.h"
 #include "xenia/kernel/xam/xam_module.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_crypt.h"
 #include "xenia/kernel/xboxkrnl/xecrypt_sha.h"
@@ -36,15 +38,21 @@
 #include "xenia/kernel/xthread.h"
 #include "xenia/memory.h"
 #include "xenia/net/host_interfaces.h"
+#include "xenia/net/internet_transport.h"
+#include "xenia/net/nostr/relay_pool.h"
 #include "xenia/net/packet_transport.h"
 
 DEFINE_string(network_transport, "tunnel",
               "How the console's network traffic travels. \"tunnel\" sends "
-              "it straight to other Xenia instances on this LAN and is the "
-              "better choice for Xenia-to-Xenia play. \"kai\" goes through an "
-              "XLink Kai engine, which reaches Xbox 360 consoles and players "
-              "over the internet. \"off\" turns the network off for every "
-              "title. While systemlink_cross_platform is on, titles with "
+              "it straight to other Xenia instances on this LAN and, through "
+              "network_nostr_relays, to those in this console's Live sessions "
+              "over the internet. It is the better choice for Xenia-to-Xenia "
+              "play. \"kai\" goes through an XLink Kai engine, which reaches "
+              "Xbox 360 consoles and players over the internet in System Link "
+              "games. It is the only way to play with real consoles, which "
+              "Live sessions can't reach. \"off\" turns "
+              "the network off for every title. While "
+              "systemlink_cross_platform is on, titles with "
               "cross-platform System Link use the local network in place of "
               "the tunnel or Kai.",
               "Network");
@@ -71,6 +79,37 @@ DEFINE_int32(network_tunnel_port, 36020,
 DEFINE_string(network_tunnel_address, "255.255.255.255",
               "Where the network tunnel sends: the LAN broadcast address "
               "or the IPv4 address of one other instance.",
+              "Network");
+DEFINE_bool(network_live_local_only, false,
+            "Keeps Live sessions on the local network. They aren't listed on "
+            "the Nostr relays, searches don't look there and players over "
+            "the internet can't join them.",
+            "Network");
+DEFINE_string(network_test_room, "",
+              "For testing play over the internet: Xenia instances that set "
+              "the same room name join each other's network, as if they were "
+              "on one LAN. Anyone who knows the name can join. Empty leaves "
+              "it off.",
+              "Network");
+DEFINE_string(network_nostr_relays,
+              "wss://nos.lol wss://nostr.mom wss://offchain.pub "
+              "wss://nostr.bitcoiner.social wss://relay.nostr.net "
+              "wss://yabu.me wss://relay.ditto.pub wss://relay.snort.social",
+              "Nostr relays, separated by spaces, through which Xenia "
+              "instances find each other to play over the internet.",
+              "Network");
+DEFINE_bool(network_upnp, true,
+            "Asks the router, with UPnP, to forward the ports Live sessions "
+            "use from the internet while they last, so players behind "
+            "stricter NATs can reach this one.",
+            "Network");
+DEFINE_string(network_stun_servers,
+              "stun.cloudflare.com:3478 stun.l.google.com:19302",
+              "STUN servers, as host:port separated by spaces, that tell "
+              "Xenia its public address for play over the internet. "
+              "Connections use the first. The first two that answer also "
+              "tell what kind of NAT this network has. Empty reaches only "
+              "instances on the same network.",
               "Network");
 
 namespace xe {
@@ -187,6 +226,55 @@ std::unique_ptr<net::secure::PacketTransport> OpenTransport(
   return transport;
 }
 
+// Adds the instances in this console's Live sessions and network_test_room to
+// |lan| unless there are no relays or the STUN server doesn't parse. Sessions
+// are listed for copies of the title with |lan_key|.
+std::unique_ptr<net::secure::PacketTransport> AddInternet(
+    KernelState* kernel_state,
+    std::unique_ptr<net::secure::PacketTransport> lan, uint32_t title_id,
+    const net::Key& lan_key) {
+  net::InternetConfig config;
+  config.relays = net::nostr::SplitRelayList(cvars::network_nostr_relays);
+  if (config.relays.empty()) {
+    XELOGE("XNet: no Nostr relays to find other instances through");
+    return lan;
+  }
+  // Separated like relays.
+  for (const std::string& stun :
+       net::nostr::SplitRelayList(cvars::network_stun_servers)) {
+    const size_t colon = stun.rfind(':');
+    uint32_t port = 0;
+    bool valid = colon != std::string::npos && colon;
+    if (valid) {
+      const char* digits_end = stun.data() + stun.size();
+      const auto [end, error] =
+          std::from_chars(stun.data() + colon + 1, digits_end, port);
+      valid =
+          error == std::errc() && end == digits_end && port && port <= 0xFFFF;
+    }
+    if (!valid) {
+      XELOGE("XNet: \"{}\" is not a STUN server as host:port", stun);
+      return lan;
+    }
+    config.stun_servers.push_back({stun.substr(0, colon), uint16_t(port)});
+  }
+  if (!config.stun_servers.empty()) {
+    config.room.stun_host = config.stun_servers[0].host;
+    config.room.stun_port = config.stun_servers[0].port;
+  }
+  XELOGI("XNet: Live sessions reach the internet through {} Nostr relays",
+         config.relays.size());
+  const std::string& room = cvars::network_test_room;
+  config.test_room.assign(room.begin(), room.end());
+  config.listings.title_id = title_id;
+  config.listings.title_secret.assign(lan_key.begin(), lan_key.end());
+  config.upnp = cvars::network_upnp;
+  config.relays_reached = [kernel_state] {
+    ShowLiveToast(kernel_state, "Relay Connected");
+  };
+  return net::OpenInternetTransport(std::move(lan), std::move(config));
+}
+
 // Titles with cross-platform System Link play on the host network as a
 // machine of the interface's subnet.
 std::unique_ptr<net::secure::PacketTransport> OpenCrossPlatformTransport(
@@ -292,6 +380,11 @@ std::unique_ptr<net::XNet> CreateXNet(KernelState* kernel_state,
     transport = OpenCrossPlatformTransport(*association.cross_platform, port);
   } else {
     transport = OpenTransport(kernel_state->xconfig()->mac_address());
+    if (transport && cvars::network_transport == "tunnel" &&
+        !cvars::network_live_local_only) {
+      transport = AddInternet(kernel_state, std::move(transport),
+                              execution->title_id, key);
+    }
   }
   if (!transport) {
     return nullptr;

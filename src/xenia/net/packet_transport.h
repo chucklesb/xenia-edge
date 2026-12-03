@@ -11,6 +11,7 @@
 #define XENIA_NET_PACKET_TRANSPORT_H_
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -20,6 +21,20 @@
 #include "xenia/net/xnet_secure.h"
 
 namespace xe::net::secure {
+
+struct SessionSlots {
+  uint32_t open_public = 0, open_private = 0;
+  uint32_t filled_public = 0, filled_private = 0;
+  bool operator==(const SessionSlots&) const = default;
+};
+
+// A Live session as it's listed beyond the LAN. Anyone can read its slots,
+// only the title's copies its details.
+struct SessionListing {
+  SessionSlots slots;
+  std::vector<uint8_t> details;
+  bool operator==(const SessionListing&) const = default;
+};
 
 // Carries this console's Ethernet frames to and from the LAN.
 class PacketTransport {
@@ -37,6 +52,20 @@ class PacketTransport {
   virtual void Wake() = 0;
   // Moves a transport on the host network to another UDP port.
   virtual bool SetPort(uint16_t port) { return false; }
+  // A Live session this console takes part in, by its key, whose other
+  // members an internet transport reaches.
+  virtual void JoinSession(const KeyId& id, const Key& key) {}
+  virtual void LeaveSession(const KeyId& id) {}
+  // Lists a Live session this console hosts beyond the LAN, replacing what it
+  // was listed with, until it's unlisted.
+  virtual void ListSession(const KeyId& id, const SessionListing& listing) {}
+  virtual void UnlistSession(const KeyId& id) {}
+  // Runs |done| once with the details of the sessions listed beyond the LAN,
+  // before this returns when the transport lists none.
+  virtual void SearchSessions(
+      std::function<void(std::vector<std::vector<uint8_t>> details)> done) {
+    done({});
+  }
 };
 
 // Host byte order.

@@ -38,6 +38,8 @@ class KernelState;
 
 namespace xam {
 
+struct JoinTicket;
+
 // X_ONLINE_S_LOGON_CONNECTION_ESTABLISHED and X_ONLINE_S_LOGON_DISCONNECTED.
 inline constexpr uint32_t kLogonConnected = 0x001510F0;
 inline constexpr uint32_t kLogonDisconnected = 0x001510F1;
@@ -51,9 +53,19 @@ bool LiveConnected(KernelState* kernel_state);
 // connected. The dashboard is always told it's disconnected since its online
 // mode needs Xbox Live's web services.
 uint32_t LogonState(KernelState* kernel_state);
+// Whether the running title is told Live is connected, without starting its
+// XNet as LogonState does.
+bool LiveConnectionUp(KernelState* kernel_state);
 // Takes the title's XNet online or offline with the profiles signed in and
 // tells titles when the Live connection changes.
 void UpdateLiveConnection(KernelState* kernel_state);
+// An "Xbox Live" toast from any thread, unless the title isn't told about
+// Live.
+void ShowLiveToast(KernelState* kernel_state, std::string text);
+// Logs that the title's Live connection came up or went down, shows it unless
+// |show| is false or the title isn't told, and tells the app.
+void ReportLiveConnection(KernelState* kernel_state, bool online,
+                          bool show = true);
 
 // What Live tells about the user at |user_index| in the sessions they host,
 // with their gamertag, and in their searches.
@@ -81,14 +93,18 @@ struct LocalPresence {
   uint32_t state = 0;
   SessionInfo session_info{};
   std::vector<uint8_t> sealed_info;
+  uint32_t filled_slots = 0;
+  uint32_t max_slots = 0;
 };
 
 // Tells the LAN what each user signed in to Live is doing.
 void PublishPresence(KernelState* kernel_state);
 // User |user_index| is in the presence session of |info|, which gives them
-// the kFriendSessionMask bits |state|.
+// the kFriendSessionMask bits |state| and has |filled_slots| of |max_slots|
+// taken.
 void SetPresenceSession(KernelState* kernel_state, uint32_t user_index,
-                        const SessionInfo& info, uint32_t state);
+                        const SessionInfo& info, uint32_t state,
+                        uint32_t filled_slots, uint32_t max_slots);
 // User |user_index| left presence session |session|, if still in it.
 void LeavePresenceSession(KernelState* kernel_state, uint32_t user_index,
                           const net::KeyId& session);
@@ -126,6 +142,9 @@ bool AnswerInvite(KernelState* kernel_state, uint32_t user_index,
 // when it can't be joined.
 bool JoinFriend(KernelState* kernel_state, uint32_t user_index,
                 uint64_t friend_xuid);
+// The first local user signed in to Live, now or when the title starts,
+// accepts an invite to |ticket|'s session.
+void AcceptJoin(KernelState* kernel_state, const JoinTicket& ticket);
 
 // XINVITE_INFO.
 using InviteInfo = std::array<uint8_t, 0x54>;

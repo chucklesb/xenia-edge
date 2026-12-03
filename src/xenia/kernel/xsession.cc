@@ -615,8 +615,17 @@ void XSession::UpdateListing() {
   if (!listed_ || !directory) {
     return;
   }
+  const auto session = Describe();
+  // Searches find only matchmaking sessions with public slots. Only those are
+  // listed where anyone with the title reads them, keys included.
+  std::optional<net::secure::SessionSlots> slots;
+  if ((flags_ & SessionFlags::MATCHMAKING) && max_public_slots_) {
+    slots = net::secure::SessionSlots{
+        session.open_public_slots, session.open_private_slots,
+        session.filled_public_slots, session.filled_private_slots};
+  }
   const uint32_t error =
-      directory->Advertise(info_.session_id, SerializeSession(Describe()));
+      directory->Advertise(info_.session_id, SerializeSession(session), slots);
   if (error) {
     XELOGW("XSession: the Live directory can't list the session, error {}",
            error);
@@ -660,8 +669,11 @@ void XSession::UpdatePresence() {
   const uint32_t state = xam::SessionPresenceState(session);
   xam::SessionInfo info;
   std::memcpy(info.data(), &info_, sizeof(info_));
+  const auto [filled_public, filled_private] = UsedSlots();
   for (uint32_t user : users) {
-    xam::SetPresenceSession(kernel_state_, user, info, state);
+    xam::SetPresenceSession(kernel_state_, user, info, state,
+                            filled_public + filled_private,
+                            max_public_slots_ + max_private_slots_);
   }
   presence_users_ = std::move(users);
 }

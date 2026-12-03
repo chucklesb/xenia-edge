@@ -44,11 +44,15 @@ namespace xe {
 namespace kernel {
 namespace xam {
 class DashMouse;
+struct JoinTicket;
 namespace ui {
 class FriendsUI;
 }  // namespace ui
 }  // namespace xam
 }  // namespace kernel
+namespace net {
+class SessionCounts;
+}  // namespace net
 namespace app {
 
 class GameListPanel;
@@ -109,6 +113,9 @@ class EmulatorWindow {
                                bool boot_animation = false);
   xe::X_STATUS RunTitle(const std::filesystem::path& path_to_file,
                         bool boot_animation = false);
+  // Joins the Live session a friend let the user join from Discord, starting
+  // its game from the library unless it's running.
+  void JoinFromDiscord(const kernel::xam::JoinTicket& ticket);
   // Offers the title update dialog before the game at |path| starts when a
   // newer update is known for its release, or some are for its other releases
   // while none is installed. The game's config has to be loaded first, since it
@@ -265,6 +272,7 @@ class EmulatorWindow {
   void ToggleDebugSettingsDialog();
   void ToggleContextMenu(bool use_cursor_position = true);
   void ShowCompatibility();
+  void ShowLiveSessions();
   void ShowFAQ();
   void ShowBuildCommit();
   void ShowAbout();
@@ -317,6 +325,10 @@ class EmulatorWindow {
   // queued for it.
   std::shared_ptr<std::atomic<bool>> library_fill_alive_ =
       std::make_shared<std::atomic<bool>>(true);
+  std::unique_ptr<net::SessionCounts> session_counts_;
+  // Tells the counts the library got apart from those of a counter since
+  // replaced.
+  uint64_t session_counts_generation_ = 0;
   std::unique_ptr<WxToolbarState> wx_toolbar_state_;
   // True when the app was started with --target and the title hasn't been
   // explicitly stopped yet — keeps the render pane visible during the gap
@@ -361,6 +373,9 @@ class EmulatorWindow {
   // Reapply the "render visible iff title open or fullscreen, game list
   // otherwise" invariant. Called on every relevant state change.
   void ApplyContentVisibility();
+  // Counts each title's sessions over the internet while the library is on
+  // screen, if the network settings let titles play there.
+  void UpdateSessionCounts(bool library_shown);
   // Whether xenia may activate its window or move the focus into it on its
   // own: never while hidden (disable_ui) and unattended only while it already
   // has the focus, as nobody asked for it.

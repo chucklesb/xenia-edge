@@ -631,8 +631,9 @@ bool COMMAND_PROCESSOR::ExecutePacketType3(uint32_t packet) XE_RESTRICT {
       } break;
       case PM4_SET_BIN_MASK: {
         assert_true(count == 2);
-        uint64_t val_hi = reader_.ReadAndSwap<uint32_t>();
+        // The low dword comes first.
         uint64_t val_lo = reader_.ReadAndSwap<uint32_t>();
+        uint64_t val_hi = reader_.ReadAndSwap<uint32_t>();
         if (COMMAND_PROCESSOR::debug_markers_enabled()) {
           COMMAND_PROCESSOR::InsertDebugMarker("PM4_SET_BIN_MASK: 0x%08X%08X",
                                                uint32_t(val_hi),
@@ -643,8 +644,9 @@ bool COMMAND_PROCESSOR::ExecutePacketType3(uint32_t packet) XE_RESTRICT {
       } break;
       case PM4_SET_BIN_SELECT: {
         assert_true(count == 2);
-        uint64_t val_hi = reader_.ReadAndSwap<uint32_t>();
+        // The low dword comes first.
         uint64_t val_lo = reader_.ReadAndSwap<uint32_t>();
+        uint64_t val_hi = reader_.ReadAndSwap<uint32_t>();
         if (COMMAND_PROCESSOR::debug_markers_enabled()) {
           COMMAND_PROCESSOR::InsertDebugMarker("PM4_SET_BIN_SELECT: 0x%08X%08X",
                                                uint32_t(val_hi),
@@ -1026,11 +1028,10 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_WAIT_REG_MEM(
         // Unlimited vblank mode (guest_display_refresh_cap=false) - spin since
         // counter updates rapidly
         ReturnFromWait();
-
-        if (!worker_running_) {
-          // Short-circuited exit.
-          return false;
-        }
+      }
+      if (!worker_running_) {
+        // Short-circuited exit.
+        return false;
       }
     }
   } while (!matched);
@@ -1191,6 +1192,9 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_EVENT_WRITE(
 
   // Writeback initiator.
   COMMAND_PROCESSOR::WriteEventInitiator(event_type);
+  if (event_type == xenos::SCREEN_EXT_INIT) {
+    screen_extents_drawn_ = false;
+  }
   if (count == 1) {
     // Just an event flag? Where does this write?
   } else {
@@ -1238,8 +1242,10 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_EVENT_WRITE_SHD(
     uint32_t writeback_size = register_file_->values[XE_GPU_REG_WRITEBACK_SIZE];
     uint32_t writeback_offset = address - writeback_base;
     // check whether the guest has written writeback base. if they haven't, skip
-    // the offset check
-    if (writeback_base != 0 && writeback_offset < writeback_size) {
+    // the offset check. The 0x7F window maps the first 16 MiB of physical
+    // memory so the offset is also the physical address written.
+    if (writeback_base != 0 && writeback_offset < writeback_size &&
+        writeback_offset < 0x01000000) {
       write_destination =
           memory_->TranslateVirtual(0x7F000000 + writeback_offset);
       // The same memory as this physical address.
@@ -1250,7 +1256,7 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_EVENT_WRITE_SHD(
   // included.
   COMMAND_PROCESSOR::WriteGuestFence(write_destination, write_physical_address,
                                      data_value);
-  trace_writer_.WriteMemoryWrite(CpuToGpu(address), 4);
+  trace_writer_.WriteMemoryWrite(CpuToGpu(write_physical_address), 4);
   return true;
 }
 
@@ -1271,26 +1277,32 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_EVENT_WRITE_EXT(
   auto endianness = static_cast<xenos::Endian>(address & 0x3);
   address &= ~0x3;
 
-  // Let us hope we can fake this.
-  // This callback tells the driver the xy coordinates affected by a previous
-  // drawcall.
+  // The box, in 8-pixel units, of the primitives drawn since the last
+  // SCREEN_EXT_INIT: min x, max x, min y, max y, min z, max z as little-endian
+  // 16-bit values swapped by the address's endianness. With no draw since INIT
+  // it's the empty box INIT sets. Primitive positions aren't known here so any
+  // draw reports the whole screen. The z range is the empty one either way.
   // https://www.google.com/patents/US20060055701
-  uint16_t extents[] = {
-      byte_swap<unsigned short>(0 >> 3),  // min x
-      byte_swap<unsigned short>(xenos::kTexture2DCubeMaxWidthHeight >>
-                                3),       // max x
-      byte_swap<unsigned short>(0 >> 3),  // min y
-      byte_swap<unsigned short>(xenos::kTexture2DCubeMaxWidthHeight >>
-                                3),  // max y
-      byte_swap<unsigned short>(0),  // min z
-      byte_swap<unsigned short>(1),  // max z
-  };
-  assert_true(endianness == xenos::Endian::k8in16);
+  uint16_t extents[6];
+  if (screen_extents_drawn_) {
+    extents[0] = 0;
+    extents[1] = xenos::kTexture2DCubeMaxWidthHeight >> 3;
+    extents[2] = 0;
+    extents[3] = xenos::kTexture2DCubeMaxWidthHeight >> 3;
+  } else {
+    extents[0] = 0x3FF;
+    extents[1] = 0;
+    extents[2] = 0x3FF;
+    extents[3] = 0;
+  }
+  extents[4] = 0x7FF;
+  extents[5] = 0;
 
-  uint16_t* destination = (uint16_t*)memory_->TranslatePhysical(address);
-
-  for (unsigned i = 0; i < 6; ++i) {
-    destination[i] = extents[i];
+  uint32_t* destination = (uint32_t*)memory_->TranslatePhysical(address);
+  for (uint32_t i = 0; i < 3; ++i) {
+    destination[i] =
+        GpuSwap(uint32_t(extents[i * 2]) | (uint32_t(extents[i * 2 + 1]) << 16),
+                endianness);
   }
 
   trace_writer_.WriteMemoryWrite(CpuToGpu(address), sizeof(extents));
@@ -1464,6 +1476,7 @@ bool COMMAND_PROCESSOR::ExecutePacketType3Draw(
         COMMAND_PROCESSOR::PushDebugMarker("%s", opcode_name);
       }
 
+      screen_extents_drawn_ = true;
       draw_succeeded = COMMAND_PROCESSOR::IssueDraw(
           vgt_draw_initiator.prim_type, vgt_draw_initiator.num_indices,
           is_indexed ? &index_buffer_info : nullptr,
