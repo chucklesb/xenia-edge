@@ -29,6 +29,9 @@ ALLOC_MEMORY = 3
 FETCH_VERTEX = 0
 FETCH_TEXTURE = 1
 FETCH_BORDER_COLOR_FRAC = 16
+FETCH_SET_LOD = 24
+FETCH_SET_GRADIENTS_HORZ = 25
+FETCH_SET_GRADIENTS_VERT = 26
 
 # Vertex formats used here (xenos::VertexFormat).
 VF_32_32_FLOAT = 37
@@ -175,17 +178,29 @@ def vfetch(dst, src, src_component, const_index, const_sel, fmt, stride,
     return Instruction((w0, w1, w2), True, is_vertex_fetch=True)
 
 
+def set_texture_state(opcode, src, src_swizzle):
+    """setTexLOD (FETCH_SET_LOD, one component) or setGradientH/V (two)
+    from r`src`, encoded as Direct3D's shaders do."""
+    swz = 0
+    for i, comp in enumerate(src_swizzle.ljust(3, src_swizzle[-1])):
+        swz |= 'xyzw'.index(comp) << (2 * i)
+    w0 = opcode | (src << 5) | (1 << 19) | (swz << 26)
+    return Instruction((w0, 0x8F1FFFFF, 0), True)
+
+
 def tfetch(dst, src, src_swizzle, const_index, dimension=1, dst_swizzle='xyzw',
            mag_filter=3, min_filter=3, mip_filter=3, aniso_filter=7,
            vol_mag_filter=3, vol_min_filter=3,
            denormalized=False, fetch_valid_only=True, use_reg_lod=False,
            use_comp_lod=True, lod_bias=0, offsets=(0, 0, 0),
-           sample_location=0, unk=0, opcode=FETCH_TEXTURE):
+           sample_location=0, unk=0, opcode=FETCH_TEXTURE,
+           use_reg_gradients=False):
     """tfetch (1D/2D/3D/cube by `dimension`) into r`dst` from r`src`'s
     `src_swizzle` (absolute, up to three components) with texture fetch
     constant `const_index`. Filters default to the fetch constant's (3, aniso
     7), as Direct3D's shaders do. `opcode` gives the other texture fetches
-    the same fields, such as getBCF."""
+    the same fields, such as getBCF and setGradientH/V (25/26), and
+    `use_reg_gradients` takes the gradients those set."""
     swz = 0
     for i, comp in enumerate(src_swizzle.ljust(3, 'x')):
         swz |= 'xyzw'.index(comp) << (2 * i)
@@ -196,7 +211,8 @@ def tfetch(dst, src, src_swizzle, const_index, dimension=1, dst_swizzle='xyzw',
           (min_filter << 14) | (mip_filter << 16) | (aniso_filter << 18) |
           (vol_mag_filter << 24) | (vol_min_filter << 26) |
           (int(use_comp_lod) << 28) | (int(use_reg_lod) << 29) | (unk << 30))
-    w2 = (sample_location << 1) | ((lod_bias & 0x7F) << 2) | (dimension << 14)
+    w2 = (int(use_reg_gradients) | (sample_location << 1) |
+          ((lod_bias & 0x7F) << 2) | (dimension << 14))
     for i, offset in enumerate(offsets):
         w2 |= (offset & 0x1F) << (16 + 5 * i)
     return Instruction((w0, w1, w2), True)

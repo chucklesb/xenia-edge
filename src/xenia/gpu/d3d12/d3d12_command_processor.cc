@@ -137,6 +137,19 @@ void D3D12CommandProcessor::RequestFrameTrace(
   CommandProcessor::RequestFrameTrace(root_path);
 }
 
+void D3D12CommandProcessor::TracePlaybackWillWriteMemory(uint32_t base_ptr,
+                                                         uint32_t length) {
+  if (shared_memory_->is_zero_copy() && length) {
+    // Zero-copy GPU accesses read guest RAM directly so they have to finish
+    // before playback overwrites it.
+    AwaitAllQueueOperationsCompletion();
+  }
+  // Playback writes through the physical view, which the resolve read watch
+  // doesn't protect. Older resolve output lands first, as it does before a
+  // guest CPU write.
+  PrepareResolvePagesForWrite(base_ptr, length);
+}
+
 void D3D12CommandProcessor::TracePlaybackWroteMemory(uint32_t base_ptr,
                                                      uint32_t length) {
   shared_memory_->MemoryInvalidationCallback(base_ptr, length, true);
@@ -666,15 +679,15 @@ bool D3D12CommandProcessor::SetupContext() {
     return false;
   }
 
-  // ROV always uses Xenos' MSAA sample positions.
-  // xenos_sample_positions targets host RTs with programmable position support.
+  // ROV uses Xenos' MSAA sample positions. Host render targets keep the
+  // default ones, as with Xenos ones their depth surfaces end up associated
+  // with the default pattern and the bottom tiles of tiled MSAA titles break.
   xenos_sample_positions_used_ =
       command_list_1_ != nullptr &&
       provider.GetProgrammableSamplePositionsTier() !=
           D3D12_PROGRAMMABLE_SAMPLE_POSITIONS_TIER_NOT_SUPPORTED &&
-      (render_target_cache_->GetPath() ==
-           RenderTargetCache::Path::kPixelShaderInterlock ||
-       cvars::xenos_sample_positions);
+      render_target_cache_->GetPath() ==
+          RenderTargetCache::Path::kPixelShaderInterlock;
 
   // Hybrid RTV queries count pre-test coverage in the pixel shader.
   zpd_hybrid_supported_ = cvars::occlusion_query_full_counters &&
@@ -2330,6 +2343,13 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
     return IssueCopy();
   }
 
+  // A trace records guest RAM the GPU copies from when the command processor
+  // gets there, so export output still in flight has to land first.
+  if (trace_writer_.is_open() && shared_memory_->GetHostBuffer() != nullptr &&
+      memexport_last_submission_ > GetCompletedSubmission()) {
+    AwaitMemexportSubmission(memexport_last_submission_);
+  }
+
   if (regs.Get<reg::RB_SURFACE_INFO>().surface_pitch == 0) {
     // Doesn't actually draw.
     // TODO(Triang3l): Do something so memexport still works in this case maybe?
@@ -2388,8 +2408,16 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
   // Exports land in guest RAM through the host buffer.
   if (cvars::memexport_enable && shared_memory_->GetHostBuffer() != nullptr) {
     for (const draw_util::MemExportRange& memexport_range : memexport_ranges_) {
-      ProvideResolveOutputForGpuWrite(memexport_range.base_address_dwords << 2,
-                                      memexport_range.size_bytes);
+      ProvideResolveOutputForGpuAccess(memexport_range.base_address_dwords << 2,
+                                       memexport_range.size_bytes);
+    }
+    // An export draw reads its inputs through the host buffer too.
+    if (memexport_used) {
+      ProvideResolveOutputForDrawInputs(
+          regs, *vertex_shader, pixel_shader,
+          index_buffer_info ? xenos::CpuToGpu(index_buffer_info->guest_base)
+                            : 0,
+          index_buffer_info ? uint32_t(index_buffer_info->length) : 0);
     }
   }
 
@@ -2425,16 +2453,32 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
   // instead, and when memexport_enable asks for device-local output.
   bool route_to_host = false;
   if (cvars::memexport_enable && shared_memory_->GetHostBuffer() != nullptr) {
+    uint32_t guest_index_length =
+        primitive_processing_result.index_buffer_type ==
+                PrimitiveProcessor::ProcessedIndexBufferType::kGuestDMA
+            ? primitive_processing_result.guest_draw_vertex_count *
+                  uint32_t(sizeof(uint32_t))
+            : 0;
     route_to_host =
         memexport_used ||
         (any_memexport_pages_written_ &&
-         ((primitive_processing_result.index_buffer_type ==
-               PrimitiveProcessor::ProcessedIndexBufferType::kGuestDMA &&
-           IsMemexportRange(
-               primitive_processing_result.guest_index_base,
-               primitive_processing_result.guest_draw_vertex_count *
-                   uint32_t(sizeof(uint32_t)))) ||
+         ((guest_index_length &&
+           IsMemexportRange(primitive_processing_result.guest_index_base,
+                            guest_index_length)) ||
           VertexFetchInMemexportRange(regs, *vertex_shader)));
+    // Resolve output reaches guest RAM only once something needs it there. A
+    // draw only reading export output reads the shared memory buffer instead
+    // while its inputs hold resolve output not copied yet, with the export
+    // output among them copied there first.
+    if (route_to_host && !memexport_used &&
+        DrawInputsHaveUncopiedResolveOutput(
+            regs, *vertex_shader, pixel_shader,
+            primitive_processing_result.guest_index_base, guest_index_length)) {
+      route_to_host = false;
+      EnsureDrawInputsInDeviceBuffer(
+          regs, *vertex_shader, pixel_shader,
+          primitive_processing_result.guest_index_base, guest_index_length);
+    }
   }
 
   reg::RB_DEPTHCONTROL normalized_depth_control =
@@ -2850,6 +2894,13 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
       }
     }
   }
+  // Without the host buffer the output is read back and only the bytes the draw
+  // changed are copied out, as the CPU may write the rest of the range in the
+  // meantime. A snapshot from before the draw tells them apart.
+  if (memexport_used && !route_to_host && !shared_memory_->is_zero_copy() &&
+      cvars::memexport_enable) {
+    SnapshotMemexportForReadback();
+  }
   // Primitive topology.
   D3D_PRIMITIVE_TOPOLOGY primitive_topology;
   if (primitive_processing_result.IsTessellated()) {
@@ -3077,49 +3128,47 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
   return true;
 }
 
-// Records copies of this draw's export output into staging buffers. The copy
-// out waits, so it is deferred to FlushMemexportStagingReadback, where one wait
-// covers every producer since the last one.
-void D3D12CommandProcessor::StageMemexportReadback() {
-  if (memexport_ranges_.empty()) {
-    return;
-  }
-  shared_memory_->UseAsCopySource();
-  SubmitBarriers();
+// Records copies of this draw's export ranges from before it into the snapshot
+// half of their staging slots.
+void D3D12CommandProcessor::SnapshotMemexportForReadback() {
+  PrepareMemexportDrawStaging();
   ID3D12Resource* device_buffer = shared_memory_->GetBuffer();
-  for (const draw_util::MemExportRange& memexport_range : memexport_ranges_) {
-    uint32_t base_bytes = memexport_range.base_address_dwords << 2;
-    if (base_bytes >= SharedMemory::kBufferSize) {
+  for (const MemexportDrawStaging& staging : memexport_draw_staging_) {
+    if (!staging.snapshot) {
       continue;
     }
-    uint32_t size_bytes = std::min(memexport_range.size_bytes,
-                                   SharedMemory::kBufferSize - base_bytes);
-    // The declared capacity can run past what the guest committed, and the
-    // copy out would write guest memory that isn't there.
-    size_bytes = WritableGuestRangeLength(base_bytes, size_bytes);
-    if (!size_bytes) {
-      continue;
-    }
-    uint64_t key = MakeReadbackResolveKey(base_bytes, size_bytes);
-    ReadbackStagingSlot* slot = AcquireReadbackStagingSlot(key, size_bytes);
+    ReadbackStagingSlot* slot = FindReadbackStagingSlot(staging.key);
     if (slot == nullptr) {
       continue;
     }
-    InsertDebugMarker("Memexport Readback (staging): 0x%08X, %u bytes",
-                      base_bytes, size_bytes);
-    deferred_command_list_.D3DCopyBufferRegion(
-        slot->buffer.resource.Get(), 0, device_buffer, base_bytes, size_bytes);
-    // Its buffer now holds the newer output, so keep one entry, at the back -
-    // copy out order is what decides overlapping ranges.
-    std::erase_if(memexport_staged_, [key](const MemexportStagedRange& staged) {
-      return staged.key == key;
-    });
-    memexport_staged_.push_back({key, base_bytes, size_bytes, 0});
-    // The fence and coherency waits are driven by the page marks. Staged output
-    // is awaited from either stage, as only a wait copies it before frame end.
-    MarkMemexportPagesWritten(base_bytes, size_bytes,
-                              IsMemexportAwaited(true, true));
+    shared_memory_->UseAsCopySource();
+    SubmitBarriers();
+    deferred_command_list_.D3DCopyBufferRegion(slot->buffer.resource.Get(), 0,
+                                               device_buffer, staging.address,
+                                               staging.length);
   }
+}
+
+// Records copies of this draw's export output into the output half of its
+// staging slots. The copy out waits and is deferred to
+// FlushMemexportStagingReadback, where one wait covers every producer since the
+// last one.
+void D3D12CommandProcessor::StageMemexportReadback() {
+  ID3D12Resource* device_buffer = shared_memory_->GetBuffer();
+  for (const MemexportDrawStaging& staging : memexport_draw_staging_) {
+    ReadbackStagingSlot* slot = FindReadbackStagingSlot(staging.key);
+    if (slot == nullptr) {
+      continue;
+    }
+    shared_memory_->UseAsCopySource();
+    SubmitBarriers();
+    InsertDebugMarker("Memexport Readback (staging): 0x%08X, %u bytes",
+                      staging.address, staging.length);
+    deferred_command_list_.D3DCopyBufferRegion(slot->buffer.resource.Get(),
+                                               staging.length, device_buffer,
+                                               staging.address, staging.length);
+  }
+  FinishMemexportDrawStaging();
 }
 
 void D3D12CommandProcessor::FlushMemexportStagingReadback() {
@@ -3148,8 +3197,9 @@ void D3D12CommandProcessor::FlushMemexportStagingReadback() {
     if (!length) {
       continue;
     }
-    ReadbackStagingToGuestRam(slot->buffer, staged.offset, staged.address,
-                              length);
+    ReadbackChangedStagingToGuestRam(slot->buffer, staged.offset,
+                                     staged.offset + staged.snapshot_size,
+                                     staged.address, length);
   }
   memexport_staged_.clear();
 }
@@ -4253,6 +4303,7 @@ bool D3D12CommandProcessor::UpdateBindingsMesa(
     int32_t color_exp_bias = color_info.color_exp_bias;
     float color_exp_bias_scale = xe::memory::Reinterpret<float>(
         int32_t(0x3F800000 + (color_exp_bias << 23)));
+    float color_alpha_exp_bias_scale = color_exp_bias_scale;
     if ((color_info.color_format == xenos::ColorRenderTargetFormat::k_16_16 ||
          color_info.color_format ==
              xenos::ColorRenderTargetFormat::k_16_16_16_16) &&
@@ -4262,10 +4313,18 @@ bool D3D12CommandProcessor::UpdateBindingsMesa(
       // Remap to -1...1 by scaling the output values by 1024/32767, losing
       // blending correctness, but getting the full range apart from -32,
       // which SNORM folds into -32767/1024. In the FSI path the EDRAM store
-      // handles the format, so the scale must not be applied.
+      // handles the format, so the scale must not be applied. An alpha the
+      // target doesn't store is only a blend factor, which the remap would
+      // make 32 times smaller.
       color_exp_bias_scale *= 1024.0f / 32767.0f;
+      if (color_info.color_format ==
+              xenos::ColorRenderTargetFormat::k_16_16_16_16 &&
+          ((normalized_color_mask >> (4 * i + 3)) & 1)) {
+        color_alpha_exp_bias_scale *= 1024.0f / 32767.0f;
+      }
     }
     sc.color_exp_bias[i] = color_exp_bias_scale;
+    sc.color_alpha_exp_bias[i] = color_alpha_exp_bias_scale;
   }
 
   // Host depth polygon offset (applied in the pixel shader when depth is not

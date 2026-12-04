@@ -184,6 +184,19 @@ void VulkanCommandProcessor::ClearReadbackBuffers() {
   }
 }
 
+void VulkanCommandProcessor::TracePlaybackWillWriteMemory(uint32_t base_ptr,
+                                                          uint32_t length) {
+  if (shared_memory_->is_zero_copy() && length) {
+    // Zero-copy GPU accesses read guest RAM directly so they have to finish
+    // before playback overwrites it.
+    AwaitAllQueueOperationsCompletion();
+  }
+  // Playback writes through the physical view, which the resolve read watch
+  // doesn't protect. Older resolve output lands first, as it does before a
+  // guest CPU write.
+  PrepareResolvePagesForWrite(base_ptr, length);
+}
+
 void VulkanCommandProcessor::TracePlaybackWroteMemory(uint32_t base_ptr,
                                                       uint32_t length) {
   shared_memory_->MemoryInvalidationCallback(base_ptr, length, true);
@@ -1862,9 +1875,11 @@ void VulkanCommandProcessor::DestroyReadbackStagingBuffer(
                                          buffer.memory);
 }
 
-// The copy into a staging buffer is recorded, so it has to drain first.
+// Evicted slots weren't used this frame so only submitted work can still be
+// copying into them. The open submission is left alone because a draw may be
+// recording into it.
 void VulkanCommandProcessor::PrepareReadbackStagingEviction() {
-  AwaitAllQueueOperationsCompletion();
+  CheckSubmissionCompletionAndDeviceLoss(GetCurrentSubmission() - 1);
 }
 
 // Orders a copy into a staging buffer against the previous one into the same
@@ -3520,6 +3535,14 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
     return IssueCopy();
   }
 
+  // A trace records guest RAM the GPU copies from when the command processor
+  // gets there, so export output still in flight has to land first.
+  if (trace_writer_.is_open() &&
+      shared_memory_->host_buffer() != VK_NULL_HANDLE &&
+      memexport_last_submission_ > GetCompletedSubmission()) {
+    AwaitMemexportSubmission(memexport_last_submission_);
+  }
+
   if (regs.Get<reg::RB_SURFACE_INFO>().surface_pitch == 0) {
     // Doesn't actually draw. Matches the Direct3D 12 backend.
     // TODO(Triang3l): Do something so memexport still works in this case maybe?
@@ -3587,8 +3610,16 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
   if (cvars::memexport_enable &&
       shared_memory_host_and_edram_descriptor_set_ != VK_NULL_HANDLE) {
     for (const draw_util::MemExportRange& memexport_range : memexport_ranges_) {
-      ProvideResolveOutputForGpuWrite(memexport_range.base_address_dwords << 2,
-                                      memexport_range.size_bytes);
+      ProvideResolveOutputForGpuAccess(memexport_range.base_address_dwords << 2,
+                                       memexport_range.size_bytes);
+    }
+    // An export draw reads its inputs through the host buffer too.
+    if (memexport_used) {
+      ProvideResolveOutputForDrawInputs(
+          regs, *vertex_shader, pixel_shader,
+          index_buffer_info ? xenos::CpuToGpu(index_buffer_info->guest_base)
+                            : 0,
+          index_buffer_info ? uint32_t(index_buffer_info->length) : 0);
     }
   }
 
@@ -4116,16 +4147,32 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
   bool route_to_host = false;
   if (cvars::memexport_enable &&
       shared_memory_host_and_edram_descriptor_set_ != VK_NULL_HANDLE) {
+    uint32_t guest_index_length =
+        primitive_processing_result.index_buffer_type ==
+                PrimitiveProcessor::ProcessedIndexBufferType::kGuestDMA
+            ? primitive_processing_result.guest_draw_vertex_count *
+                  uint32_t(sizeof(uint32_t))
+            : 0;
     route_to_host =
         memexport_used ||
         (any_memexport_pages_written_ &&
-         ((primitive_processing_result.index_buffer_type ==
-               PrimitiveProcessor::ProcessedIndexBufferType::kGuestDMA &&
-           IsMemexportRange(
-               primitive_processing_result.guest_index_base,
-               primitive_processing_result.guest_draw_vertex_count *
-                   uint32_t(sizeof(uint32_t)))) ||
+         ((guest_index_length &&
+           IsMemexportRange(primitive_processing_result.guest_index_base,
+                            guest_index_length)) ||
           VertexFetchInMemexportRange(regs, *vertex_shader)));
+    // Resolve output reaches guest RAM only once something needs it there. A
+    // draw only reading export output reads the shared memory buffer instead
+    // while its inputs hold resolve output not copied yet, with the export
+    // output among them copied there first.
+    if (route_to_host && !memexport_used &&
+        DrawInputsHaveUncopiedResolveOutput(
+            regs, *vertex_shader, pixel_shader,
+            primitive_processing_result.guest_index_base, guest_index_length)) {
+      route_to_host = false;
+      EnsureDrawInputsInDeviceBuffer(
+          regs, *vertex_shader, pixel_shader,
+          primitive_processing_result.guest_index_base, guest_index_length);
+    }
   }
   {
     // Select this draw's shared-memory set, forcing a re-bind only if it
@@ -4272,6 +4319,13 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
         std::max(memexport_extent_end,
                  memexport_range_base_bytes + memexport_range.size_bytes);
   }
+  // Without the host buffer the output is read back and only the bytes the draw
+  // changed are copied out, as the CPU may write the rest of the range in the
+  // meantime. A snapshot from before the draw tells them apart.
+  if (!memexport_ranges_.empty() && !route_to_host &&
+      !shared_memory_->is_zero_copy() && cvars::memexport_enable) {
+    SnapshotMemexportForReadback();
+  }
 
   // Insert the shared memory barrier if needed.
   // TODO(Triang3l): Find some PM4 command that can be used for indication of
@@ -4404,56 +4458,57 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
   return true;
 }
 
-// Records copies of this draw's export output into staging buffers. The copy
-// out waits, so it is deferred to FlushMemexportStagingReadback, where one wait
-// covers every producer since the last one.
-void VulkanCommandProcessor::StageMemexportReadback() {
-  if (memexport_ranges_.empty()) {
-    return;
-  }
-  shared_memory_->Use(VulkanSharedMemory::Usage::kRead);
-  SubmitBarriers(true);
+// Records copies of this draw's export ranges from before it into the snapshot
+// half of their staging slots.
+void VulkanCommandProcessor::SnapshotMemexportForReadback() {
+  PrepareMemexportDrawStaging();
   VkBuffer device_buffer = shared_memory_->buffer();
-  for (const draw_util::MemExportRange& memexport_range : memexport_ranges_) {
-    uint32_t base_bytes = memexport_range.base_address_dwords << 2;
-    if (base_bytes >= SharedMemory::kBufferSize) {
+  for (const MemexportDrawStaging& staging : memexport_draw_staging_) {
+    if (!staging.snapshot) {
       continue;
     }
-    uint32_t size_bytes = std::min(memexport_range.size_bytes,
-                                   SharedMemory::kBufferSize - base_bytes);
-    // The declared capacity can run past what the guest committed, and the
-    // copy out would write guest memory that isn't there.
-    size_bytes = WritableGuestRangeLength(base_bytes, size_bytes);
-    if (!size_bytes) {
-      continue;
-    }
-    uint64_t key = MakeReadbackResolveKey(base_bytes, size_bytes);
-    ReadbackStagingSlot* slot = AcquireReadbackStagingSlot(key, size_bytes);
+    ReadbackStagingSlot* slot = FindReadbackStagingSlot(staging.key);
     if (slot == nullptr) {
       continue;
     }
+    shared_memory_->Use(VulkanSharedMemory::Usage::kRead);
+    VkBuffer staging_buffer = slot->buffer.buffer;
+    OrderReadbackStagingWrite(staging_buffer);
+    SubmitBarriers(true);
+    VkBufferCopy copy_region = {};
+    copy_region.srcOffset = staging.address;
+    copy_region.dstOffset = 0;
+    copy_region.size = staging.length;
+    deferred_command_buffer_.CmdVkCopyBuffer(device_buffer, staging_buffer, 1,
+                                             &copy_region);
+  }
+}
+
+// Records copies of this draw's export output into the output half of its
+// staging slots. The copy out waits and is deferred to
+// FlushMemexportStagingReadback, where one wait covers every producer since the
+// last one.
+void VulkanCommandProcessor::StageMemexportReadback() {
+  VkBuffer device_buffer = shared_memory_->buffer();
+  for (const MemexportDrawStaging& staging : memexport_draw_staging_) {
+    ReadbackStagingSlot* slot = FindReadbackStagingSlot(staging.key);
+    if (slot == nullptr) {
+      continue;
+    }
+    shared_memory_->Use(VulkanSharedMemory::Usage::kRead);
     VkBuffer staging_buffer = slot->buffer.buffer;
     OrderReadbackStagingWrite(staging_buffer);
     SubmitBarriers(true);
     InsertDebugMarker("Memexport Readback (staging): 0x%08X, %u bytes",
-                      base_bytes, size_bytes);
+                      staging.address, staging.length);
     VkBufferCopy copy_region = {};
-    copy_region.srcOffset = base_bytes;
-    copy_region.dstOffset = 0;
-    copy_region.size = size_bytes;
+    copy_region.srcOffset = staging.address;
+    copy_region.dstOffset = staging.length;
+    copy_region.size = staging.length;
     deferred_command_buffer_.CmdVkCopyBuffer(device_buffer, staging_buffer, 1,
                                              &copy_region);
-    // Its buffer now holds the newer output, so keep one entry, at the back -
-    // copy out order is what decides overlapping ranges.
-    std::erase_if(memexport_staged_, [key](const MemexportStagedRange& staged) {
-      return staged.key == key;
-    });
-    memexport_staged_.push_back({key, base_bytes, size_bytes, 0});
-    // The fence and coherency waits are driven by the page marks. Staged output
-    // is awaited from either stage, as only a wait copies it before frame end.
-    MarkMemexportPagesWritten(base_bytes, size_bytes,
-                              IsMemexportAwaited(true, true));
   }
+  FinishMemexportDrawStaging();
 }
 
 void VulkanCommandProcessor::FlushMemexportStagingReadback() {
@@ -4484,7 +4539,9 @@ void VulkanCommandProcessor::FlushMemexportStagingReadback() {
     }
     const ReadbackStagingBuffer& staging = slot->buffer;
     InvalidateReadbackStaging(staging);
-    ReadbackStagingToGuestRam(staging, staged.offset, staged.address, length);
+    ReadbackChangedStagingToGuestRam(staging, staged.offset,
+                                     staged.offset + staged.snapshot_size,
+                                     staged.address, length);
   }
   memexport_staged_.clear();
 }
@@ -6856,6 +6913,7 @@ void VulkanCommandProcessor::UpdateSystemConstantValues(
     float color_exp_bias_scale;
     *reinterpret_cast<int32_t*>(&color_exp_bias_scale) =
         UINT32_C(0x3F800000) + (color_exp_bias << 23);
+    float color_alpha_exp_bias_scale = color_exp_bias_scale;
     if (render_target_cache_->GetPath() ==
             RenderTargetCache::Path::kHostRenderTargets &&
         (color_info.color_format == xenos::ColorRenderTargetFormat::k_16_16 &&
@@ -6865,11 +6923,20 @@ void VulkanCommandProcessor::UpdateSystemConstantValues(
              !render_target_cache_->IsFixedRGBA16TruncatedToMinus1To1())) {
       // Remap to -1...1 by scaling the output values by 1024/32767, losing
       // blending correctness, but getting the full range apart from -32,
-      // which SNORM folds into -32767/1024.
+      // which SNORM folds into -32767/1024. An alpha the target doesn't store
+      // is only a blend factor, which the remap would make 32 times smaller.
       color_exp_bias_scale *= 1024.0f / 32767.0f;
+      if (color_info.color_format ==
+              xenos::ColorRenderTargetFormat::k_16_16_16_16 &&
+          ((normalized_color_mask >> (4 * i + 3)) & 1)) {
+        color_alpha_exp_bias_scale *= 1024.0f / 32767.0f;
+      }
     }
     dirty |= system_constants_.color_exp_bias[i] != color_exp_bias_scale;
     system_constants_.color_exp_bias[i] = color_exp_bias_scale;
+    dirty |=
+        system_constants_.color_alpha_exp_bias[i] != color_alpha_exp_bias_scale;
+    system_constants_.color_alpha_exp_bias[i] = color_alpha_exp_bias_scale;
   }
 
   if (!edram_fragment_shader_interlock && host_depth_polygon_offset) {

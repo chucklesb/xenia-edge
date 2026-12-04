@@ -167,8 +167,6 @@ class CommandProcessor {
   virtual void InvalidateGpuMemory();
   virtual void ClearReadbackBuffers();
 
-  TraceWriter& trace_writer() { return trace_writer_; }
-
   // Whether resolve output reaches guest RAM when the CPU accesses it.
   bool IsReadbackResolveEnabled() const;
 
@@ -216,6 +214,15 @@ class CommandProcessor {
     return trace_state_ == TraceState::kStreaming;
   }
 
+  // Complete queued accesses before playback overwrites aliased guest RAM.
+  virtual void TracePlaybackWillWriteMemory(uint32_t base_ptr,
+                                            uint32_t length) {}
+  // Waits for the GPU work so far and makes the guest memory it wrote in
+  // [base, base + size) visible to the host, on the command processor thread.
+  // Returns false if the work didn't complete.
+  virtual bool AwaitGuestMemoryWrites(uint32_t base, uint32_t size) {
+    return true;
+  }
   virtual void TracePlaybackWroteMemory(uint32_t base_ptr, uint32_t length) = 0;
 
   // Shadowed by backends that route memory export through guest RAM (see
@@ -754,6 +761,8 @@ class CommandProcessor {
   };
   TraceState trace_state_ = TraceState::kDisabled;
   std::filesystem::path trace_stream_path_;
+  // When BeginTracing was called, for the stream file name.
+  std::string trace_stream_timestamp_;
   std::filesystem::path trace_frame_path_;
   // Full path of the frame trace currently being written, so the reference
   // screenshot can be saved beside it when the frame closes.

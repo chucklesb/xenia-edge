@@ -704,6 +704,8 @@ void SpirvShaderTranslator::StartTranslation() {
        type_uint4_array_8},
       {"param_gen_window_offset",
        offsetof(SystemConstants, param_gen_window_offset), type_float2_},
+      {"color_alpha_exp_bias", offsetof(SystemConstants, color_alpha_exp_bias),
+       type_float4_},
   };
   id_vector_temp_.clear();
   id_vector_temp_.reserve(xe::countof(system_constants));
@@ -3691,6 +3693,7 @@ void SpirvShaderTranslator::StartFragmentShaderBeforeMain() {
     // to the Output variables at the end.
     if (!edram_fragment_shader_interlock_) {
       std::ranges::fill(output_fragment_data_, spv::NoResult);
+      output_fragment_data_rt0_blend_source_ = spv::NoResult;
       static const char* const kFragmentDataOutputNames[] = {
           "xe_out_fragment_data_0",
           "xe_out_fragment_data_1",
@@ -3719,6 +3722,19 @@ void SpirvShaderTranslator::StartFragmentShaderBeforeMain() {
         builder_->addDecoration(output_fragment_data_rt,
                                 spv::DecorationInvariant);
         main_interface_.push_back(output_fragment_data_rt);
+      }
+      if (shader_modification.pixel.rt0_dual_source_blend &&
+          output_fragment_data_[0] != spv::NoResult) {
+        output_fragment_data_rt0_blend_source_ = builder_->createVariable(
+            spv::NoPrecision, spv::StorageClassOutput, type_float4_,
+            "xe_out_fragment_data_0_blend_source");
+        builder_->addDecoration(output_fragment_data_rt0_blend_source_,
+                                spv::DecorationLocation, 0);
+        builder_->addDecoration(output_fragment_data_rt0_blend_source_,
+                                spv::DecorationIndex, 1);
+        builder_->addDecoration(output_fragment_data_rt0_blend_source_,
+                                spv::DecorationInvariant);
+        main_interface_.push_back(output_fragment_data_rt0_blend_source_);
       }
     }
   }

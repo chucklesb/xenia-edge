@@ -68,9 +68,17 @@ class MetalCommandProcessor : public CommandProcessor {
                                  kernel::KernelState* kernel_state);
   ~MetalCommandProcessor();
 
+  void TracePlaybackWillWriteMemory(uint32_t base_ptr,
+                                    uint32_t length) override;
   void TracePlaybackWroteMemory(uint32_t base_ptr, uint32_t length) override;
+  // Shared memory aliases guest memory so completing the queue is enough.
+  bool AwaitGuestMemoryWrites(uint32_t base, uint32_t size) override {
+    AwaitAllQueueOperationsCompletion();
+    return true;
+  }
   void RestoreEdramSnapshot(const void* snapshot) override;
   void InitializeTrace() override;
+  bool DumpEdramSnapshotToFile(const std::filesystem::path& path) override;
   void ClearCaches() override;
   void InvalidateGpuMemory() override;
   void ClearReadbackBuffers() override;

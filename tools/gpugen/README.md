@@ -56,8 +56,15 @@ Suites:
   `.bin` files.
 - `vfetch`, `edges`, `mexport`: vertex fetch conversions and indexing, memory
   export formats and addressing.
+- `resolvefetch`: the next draw reading what a Resolve or a memory export
+  just wrote, by vertex and texture fetch.
 - `tfetch`, `tfetch_formats`, `tfilter`, `tfilter_probes`: texture fetch
   conversions, block formats, endianness, filtering and addressing.
+- `taniso`: anisotropic filtering with register gradients, its tap count and
+  placement and the fetch constant's aniso walk bits.
+- `tmips`, `texlod`, `texgrad`, `texaniso`: mip levels and their layout, the
+  LOD of register LODs and gradients and its precision, LOD biases and the
+  anisotropic LOD, from vertex shaders.
 - `getbcf`: getBCF in each clamp mode, filter, format and dimension, next to
   a tfetch of the border at the same coordinates.
 - `pixel`, `pixel_probes`, `snap`, `msaa`: pixel shader inputs (interpolation,

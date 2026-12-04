@@ -11,8 +11,10 @@
 
 #include <algorithm>
 #include <chrono>
+#include <ctime>
 #include <fstream>
 
+#include "third_party/fmt/include/fmt/chrono.h"
 #include "third_party/fmt/include/fmt/format.h"
 #include "third_party/stb/stb_image_write.h"
 #include "xenia/base/clock.h"
@@ -323,6 +325,16 @@ void CommandProcessor::BeginTracing(const std::filesystem::path& root_path) {
   // Streaming starts on the next primary buffer execute.
   trace_state_ = TraceState::kStreaming;
   trace_stream_path_ = root_path;
+  // The file is named by when streaming starts so it doesn't replace an older
+  // one.
+  std::time_t now = std::time(nullptr);
+  std::tm local_time = {};
+#if XE_PLATFORM_WIN32
+  localtime_s(&local_time, &now);
+#else
+  localtime_r(&now, &local_time);
+#endif
+  trace_stream_timestamp_ = fmt::format("{:%Y-%m-%dT%H-%M-%S}", local_time);
 }
 
 void CommandProcessor::EndTracing() {
@@ -620,9 +632,14 @@ void CommandProcessor::ShutdownContext() {
 }
 
 uint32_t CommandProcessor::GuestReadPtrOffset(int32_t offset) const {
-  return uint32_t(reader_.read_ptr() -
-                  reinterpret_cast<uintptr_t>(memory_->physical_membase()) +
-                  offset);
+  uintptr_t ptr = reader_.read_ptr() + offset;
+  // Reading the last dword wraps the cursor to the beginning of the ring.
+  // Tracing still needs the address of that dword, including for one-word NOPs.
+  if (ptr < reinterpret_cast<uintptr_t>(reader_.buffer())) {
+    ptr += reader_.capacity();
+  }
+  return uint32_t(ptr -
+                  reinterpret_cast<uintptr_t>(memory_->physical_membase()));
 }
 
 void CommandProcessor::InitializeRingBuffer(uint32_t ptr, uint32_t size_log2) {

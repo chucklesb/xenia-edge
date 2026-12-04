@@ -159,7 +159,22 @@ class VulkanCommandProcessor final : public CommandProcessor {
   void InvalidateGpuMemory() override;
   void ClearReadbackBuffers() override;
 
+  void TracePlaybackWillWriteMemory(uint32_t base_ptr,
+                                    uint32_t length) override;
   void TracePlaybackWroteMemory(uint32_t base_ptr, uint32_t length) override;
+  // Waits for all GPU work, then copies its output in [base, base + size) into
+  // guest RAM so the range can be read through the physical view, which read
+  // watches don't cover. Without zero-copy, resolve output otherwise reaches
+  // guest RAM only when the CPU faults on it and staged memexport output only
+  // at frame end.
+  bool AwaitGuestMemoryWrites(uint32_t base, uint32_t size) override {
+    if (!AwaitAllQueueOperationsCompletion()) {
+      return false;
+    }
+    FlushMemexportStagingReadback();
+    ProvideResolveOutput(base, size, false);
+    return true;
+  }
 
   void InitializeShaderStorage(
       const std::filesystem::path& cache_root, uint32_t title_id, bool blocking,
@@ -371,6 +386,7 @@ class VulkanCommandProcessor final : public CommandProcessor {
   // ReadbackStagingSlot.
 #include "../command_processor_readback_staging.inc"
   void OrderReadbackStagingWrite(VkBuffer staging_buffer);
+  void SnapshotMemexportForReadback();
   void StageMemexportReadback();
   void FlushMemexportStagingReadback();
   void AwaitMemexportSubmission(uint64_t submission) {
@@ -389,8 +405,10 @@ class VulkanCommandProcessor final : public CommandProcessor {
     uint64_t key;
     uint32_t address;
     uint32_t length;
-    // Where address lies in the slot's buffer.
+    // Where address lies in the slot's snapshot of the range from before the
+    // export. Its output lies snapshot_size further.
     uint32_t offset;
+    uint32_t snapshot_size;
   };
   std::vector<MemexportStagedRange> memexport_staged_;
   // For EnsureMemexportRangeInDeviceBuffer.

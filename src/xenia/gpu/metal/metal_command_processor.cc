@@ -1380,6 +1380,17 @@ MetalCommandProcessor::SpirvArgumentBufferPage::~SpirvArgumentBufferPage() {
   }
 }
 
+void MetalCommandProcessor::TracePlaybackWillWriteMemory(uint32_t base_ptr,
+                                                         uint32_t length) {
+  if (!shared_memory_ || !length) {
+    return;
+  }
+  // Submission alone does not keep the GPU from seeing a later CPU restore.
+  // Without range tracking, consume all recorded work before overwriting
+  // guest RAM that GPU accesses may alias.
+  AwaitAllQueueOperationsCompletion();
+}
+
 void MetalCommandProcessor::TracePlaybackWroteMemory(uint32_t base_ptr,
                                                      uint32_t length) {
   if (shared_memory_) {
@@ -1393,6 +1404,21 @@ void MetalCommandProcessor::TracePlaybackWroteMemory(uint32_t base_ptr,
 void MetalCommandProcessor::InitializeTrace() {
   CommandProcessor::InitializeTrace();
 
+  auto abandon_trace = [this](const char* reason) {
+    XELOGE("Metal: abandoning frame trace: {}", reason);
+    trace_writer_.Close();
+    trace_state_ = TraceState::kDisabled;
+    trace_frame_file_path_.clear();
+  };
+
+  // Ownership may already name destinations whose transfers were deferred by
+  // an abandoned draw. Materialize them before the standalone snapshot reads.
+  if (render_target_cache_ &&
+      !render_target_cache_->FlushPendingDrawPassTransfers()) {
+    abandon_trace("the queued ownership transfers could not be completed");
+    return;
+  }
+
   // Neither download is bracketed by a submission of its own, so everything in
   // flight has to have landed before they read what the GPU wrote.
   EndCommandBuffer();
@@ -1400,13 +1426,45 @@ void MetalCommandProcessor::InitializeTrace() {
     AwaitSubmissionCompletion(submission_current_);
   }
 
-  if (render_target_cache_ &&
-      render_target_cache_->InitializeTraceSubmitDownloads()) {
+  if (render_target_cache_) {
+    // DumpRenderTargets uses submission-owned argument pages even when its
+    // compute commands are submitted separately. EndCommandBuffer above removed
+    // that owner. Keep a fresh submission alive while the standalone dump and
+    // readback run synchronously. The next guest draw can reuse it afterwards.
+    if (!EnsureCommandBuffer() ||
+        !render_target_cache_->InitializeTraceSubmitDownloads()) {
+      abandon_trace("the initial EDRAM snapshot could not be captured");
+      return;
+    }
     render_target_cache_->InitializeTraceCompleteDownloads();
   }
   if (shared_memory_ && shared_memory_->InitializeTraceSubmitDownloads()) {
     shared_memory_->InitializeTraceCompleteDownloads();
   }
+}
+
+bool MetalCommandProcessor::DumpEdramSnapshotToFile(
+    const std::filesystem::path& path) {
+  if (!render_target_cache_) {
+    return false;
+  }
+  // Ownership already names the destinations of transfers queued for the next
+  // draw's pass, which a replay stopped mid-frame never encodes.
+  if (!render_target_cache_->FlushPendingDrawPassTransfers()) {
+    return false;
+  }
+  // As in InitializeTrace, the download reads what everything in flight wrote.
+  EndCommandBuffer();
+  if (submission_current_) {
+    AwaitSubmissionCompletion(submission_current_);
+  }
+  // The dump's argument pages belong to a submission even though its compute
+  // commands are submitted separately.
+  if (!EnsureCommandBuffer() ||
+      !render_target_cache_->InitializeTraceSubmitDownloads()) {
+    return false;
+  }
+  return render_target_cache_->WriteEdramSnapshotToFile(path);
 }
 
 void MetalCommandProcessor::RestoreEdramSnapshot(const void* snapshot) {
@@ -1430,6 +1488,12 @@ void MetalCommandProcessor::RestoreEdramSnapshot(const void* snapshot) {
   // Trace playback frame boundary: drop resolve-write tracking from previous
   // frame before restoring a new snapshot.
   ClearResolvedMemory();
+  // Restoring the snapshot also dumps its bootstrap render target. The dump's
+  // descriptor allocations require a live submission, just like capture.
+  if (!EnsureCommandBuffer()) {
+    XELOGE("Metal: unable to begin submission for EDRAM snapshot restore");
+    return;
+  }
   render_target_cache_->RestoreEdramSnapshot(snapshot);
 }
 
@@ -6608,11 +6672,6 @@ MetalCommandProcessor::GetCurrentSpirvPixelShaderModification(
     modification.pixel.depth_stencil_mode = DepthStencilMode::kNoModifiers;
   }
 
-  // Initialize MIN/MAX blend pre-multiply factors to kOne (no pre-multiply).
-  modification.pixel.rt0_blend_rgb_factor_for_premult =
-      xenos::BlendFactor::kOne;
-  modification.pixel.rt0_blend_a_factor_for_premult = xenos::BlendFactor::kOne;
-
   bool rt0_minmax_premult_rgb_expected = false;
   bool rt0_minmax_premult_a_expected = false;
   if (shader.writes_color_target(0)) {
@@ -6628,14 +6687,10 @@ MetalCommandProcessor::GetCurrentSpirvPixelShaderModification(
          blend_control.alpha_comb_fcn == xenos::BlendOp::kMax) &&
         blend_control.alpha_srcblend == xenos::BlendFactor::kSrcAlpha &&
         blend_control.alpha_destblend == xenos::BlendFactor::kOne;
-    if (rt0_minmax_premult_rgb_expected) {
-      modification.pixel.rt0_blend_rgb_factor_for_premult =
-          xenos::BlendFactor::kSrcAlpha;
-    }
-    if (rt0_minmax_premult_a_expected) {
-      modification.pixel.rt0_blend_a_factor_for_premult =
-          xenos::BlendFactor::kSrcAlpha;
-    }
+    modification.pixel.rt0_rgb_premult_src_alpha =
+        uint32_t(rt0_minmax_premult_rgb_expected);
+    modification.pixel.rt0_a_premult_src_alpha =
+        uint32_t(rt0_minmax_premult_a_expected);
   }
   if (rt0_minmax_premult_rgb_expected || rt0_minmax_premult_a_expected) {
     XELOGD(
@@ -6643,8 +6698,8 @@ MetalCommandProcessor::GetCurrentSpirvPixelShaderModification(
         "a={}) selected(rgb={},a={})",
         shader.ucode_data_hash(), rt0_minmax_premult_rgb_expected ? 1 : 0,
         rt0_minmax_premult_a_expected ? 1 : 0,
-        uint32_t(modification.pixel.rt0_blend_rgb_factor_for_premult),
-        uint32_t(modification.pixel.rt0_blend_a_factor_for_premult));
+        uint32_t(modification.pixel.rt0_rgb_premult_src_alpha),
+        uint32_t(modification.pixel.rt0_a_premult_src_alpha));
   }
 
   // Extract 1 bit per RT from the 4-bits-per-RT normalized_color_mask.
@@ -7123,6 +7178,7 @@ void MetalCommandProcessor::UpdateSpirvSystemConstantValues(
     float color_exp_bias_scale;
     *reinterpret_cast<int32_t*>(&color_exp_bias_scale) =
         UINT32_C(0x3F800000) + (color_exp_bias << 23);
+    float color_alpha_exp_bias_scale = color_exp_bias_scale;
     if (render_target_cache_->GetPath() ==
             RenderTargetCache::Path::kHostRenderTargets &&
         ((color_infos[i].color_format ==
@@ -7132,10 +7188,18 @@ void MetalCommandProcessor::UpdateSpirvSystemConstantValues(
               xenos::ColorRenderTargetFormat::k_16_16_16_16 &&
           !render_target_cache_->IsFixedRGBA16TruncatedToMinus1To1()))) {
       // Remap to -1...1 by scaling the output values by 1024/32767, so the
-      // SNORM bits are the EDRAM ones apart from -32.
+      // SNORM bits are the EDRAM ones apart from -32. An alpha the target
+      // doesn't store is only a blend factor, which the remap would make 32
+      // times smaller.
       color_exp_bias_scale *= 1024.0f / 32767.0f;
+      if (color_infos[i].color_format ==
+              xenos::ColorRenderTargetFormat::k_16_16_16_16 &&
+          ((normalized_color_mask >> (4 * i + 3)) & 1)) {
+        color_alpha_exp_bias_scale *= 1024.0f / 32767.0f;
+      }
     }
     consts.color_exp_bias[i] = color_exp_bias_scale;
+    consts.color_alpha_exp_bias[i] = color_alpha_exp_bias_scale;
   }
 
   // User clip planes and tessellation constants in the system constants.
