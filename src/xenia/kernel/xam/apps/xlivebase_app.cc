@@ -51,6 +51,7 @@ constexpr uint32_t kRequestSize = 0x28;
 constexpr uint32_t kTaskRequestOffset = 0x18;
 constexpr uint32_t kTaskResultsOffset = 0x2C;
 constexpr uint32_t kStringVerifyRequest = 0x0801;
+constexpr uint32_t kStorageEnumerateRequest = 0x0E14;
 // Titles of different XDKs send XInviteSend as either.
 constexpr uint32_t kInviteSendRequest = 0x0587;
 constexpr uint32_t kInviteSendRequestOld = 0x0583;
@@ -72,6 +73,16 @@ static uint64_t LiveXuid(KernelState* kernel_state, uint32_t user_index) {
 }
 
 static bool OnlineXuid(uint64_t xuid) { return xuid >> 48 == 0x0009; }
+
+// The task of a Live request, 0 for other messages.
+static uint32_t RequestTask(Memory* memory, uint32_t message,
+                            uint32_t buffer_ptr, uint32_t buffer_length) {
+  if ((message & 0xFFFF8000) != 0x50000 || !buffer_ptr ||
+      buffer_length != kRequestSize) {
+    return 0;
+  }
+  return xe::load_and_swap<uint32_t>(memory->TranslateVirtual(buffer_ptr));
+}
 
 XLiveBaseApp::XLiveBaseApp(KernelState* kernel_state)
     : App(kernel_state, 0xFC) {}
@@ -218,31 +229,41 @@ X_HRESULT XLiveBaseApp::DispatchMessageSync(uint32_t message,
   }
   // A title numbers a Live request by its place in the title's own table of
   // them, so only the request's ID names it.
-  if ((message & 0xFFFF8000) == 0x50000 && buffer_ptr &&
-      buffer_length == kRequestSize) {
-    const uint32_t task_ptr = xe::load_and_swap<uint32_t>(buffer);
-    if (task_ptr) {
-      const uint32_t request =
-          xe::load_and_swap<uint32_t>(memory_->TranslateVirtual(task_ptr));
-      switch (request) {
-        case kStringVerifyRequest:
-          XELOGD("XStringVerify({:08X})", task_ptr);
-          return XStringVerify(task_ptr);
-        case kInviteSendRequest:
-        case kInviteSendRequestOld:
-          XELOGD("XInviteSend({:08X})", task_ptr);
-          return XInviteSend(task_ptr);
-      }
-      XELOGE("Unimplemented XLIVEBASE request {:04X}, msg={:08X}, arg1={:08X}",
-             request, message, buffer_ptr);
-      return X_E_FAIL;
+  if (const uint32_t task_ptr =
+          RequestTask(memory_, message, buffer_ptr, buffer_length)) {
+    const uint32_t request =
+        xe::load_and_swap<uint32_t>(memory_->TranslateVirtual(task_ptr));
+    switch (request) {
+      case kStringVerifyRequest:
+        XELOGD("XStringVerify({:08X})", task_ptr);
+        return XStringVerify(task_ptr);
+      case kStorageEnumerateRequest:
+        XELOGD("XStorageEnumerate({:08X})", task_ptr);
+        return XStorageEnumerate(task_ptr);
+      case kInviteSendRequest:
+      case kInviteSendRequestOld:
+        XELOGD("XInviteSend({:08X})", task_ptr);
+        return XInviteSend(task_ptr);
     }
+    XELOGE("Unimplemented XLIVEBASE request {:04X}, msg={:08X}, arg1={:08X}",
+           request, message, buffer_ptr);
+    return X_E_FAIL;
   }
   XELOGE(
       "Unimplemented XLIVEBASE message app={:08X}, msg={:08X}, arg1={:08X}, "
       "arg2={:08X}",
       app_id(), message, buffer_ptr, buffer_length);
   return X_E_FAIL;
+}
+
+// Titles allocate a started request's task with XamAlloc and leave it to be
+// freed once the request has run.
+void XLiveBaseApp::FinishRequest(uint32_t message, uint32_t buffer_ptr,
+                                 uint32_t buffer_length) {
+  if (const uint32_t task_ptr =
+          RequestTask(memory_, message, buffer_ptr, buffer_length)) {
+    memory_->SystemHeapFree(task_ptr);
+  }
 }
 
 uint32_t XLiveBaseApp::Argument(uint32_t args_ptr, uint32_t index) const {
@@ -287,6 +308,26 @@ X_HRESULT XLiveBaseApp::XStringVerify(uint32_t task_ptr) {
   std::memset(results, 0, 8 + count * 4u);
   xe::store_and_swap<uint16_t>(results, count);
   xe::store_and_swap<uint32_t>(results + 4, results_ptr + 8);
+  return X_E_SUCCESS;
+}
+
+X_HRESULT XLiveBaseApp::XStorageEnumerate(uint32_t task_ptr) {
+  auto task = memory_->TranslateVirtual(task_ptr);
+  const uint32_t results_ptr =
+      xe::load_and_swap<uint32_t>(task + kTaskResultsOffset);
+  const uint32_t results_size =
+      xe::load_and_swap<uint32_t>(task + kTaskResultsOffset + 4);
+  if (!results_ptr) {
+    return X_E_INVALIDARG;
+  }
+  // XSTORAGE_ENUMERATE_RESULTS: the total, how many are returned and where.
+  // There is no storage server so nothing is ever stored.
+  if (results_size < 12) {
+    return X_E_INSUFFICIENT_BUFFER;
+  }
+  auto results = memory_->TranslateVirtual(results_ptr);
+  std::memset(results, 0, 12);
+  xe::store_and_swap<uint32_t>(results + 8, results_ptr + 12);
   return X_E_SUCCESS;
 }
 

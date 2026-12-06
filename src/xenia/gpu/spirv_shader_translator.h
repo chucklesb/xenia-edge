@@ -116,6 +116,10 @@ class SpirvShaderTranslator : public ShaderTranslator {
       // from the raw position, after the user clip plane and vertex kill cull
       // distances (see draw_util::IsDiscardBandCulledWithCullDistances).
       uint32_t discard_band_cull_distances : 1;
+      // A 2D fetch of the shader is from a 3D or a stacked texture, so 2D
+      // fetches are 3D ones with Z from the third source component (see
+      // Features::fetch_2d_as_3d).
+      uint32_t fetch_2d_as_3d : 1;
     } vertex;
     struct PixelShaderModification {
       // uint32_t 0.
@@ -147,8 +151,10 @@ class SpirvShaderTranslator : public ShaderTranslator {
       // shader outputs the source without the remap at index 1 for the
       // blender's SRC1 factors.
       uint32_t rt0_dual_source_blend : 1;
-      // Only used by the FSI path, which needs the bits it carves from the host
-      // render target fields.
+      // The FSI path needs these on top of the bits it carves from the host
+      // render target fields. The host render target path keeps the 7e3 alpha
+      // companion mask in the lower 4 (see alpha_7e3_companions) and
+      // fetch_2d_as_3d in the next.
       uint32_t fsi_only_bits : 7;
       // For host render targets - which color render targets are actually
       // bound.
@@ -227,6 +233,19 @@ class SpirvShaderTranslator : public ShaderTranslator {
       void set_fsi_no_blending(bool value) {
         fsi_no_blending_or_zpd_total = uint32_t(value);
       }
+      // Host render target path - the color render targets that also output
+      // their alpha at location 4 + index, to their 2-bit alpha companion.
+      uint32_t alpha_7e3_companions() const { return fsi_only_bits & 0xF; }
+      void set_alpha_7e3_companions(uint32_t mask) {
+        assert_zero(mask >> xenos::kMaxColorRenderTargets);
+        fsi_only_bits = (fsi_only_bits & ~uint32_t(0xF)) | mask;
+      }
+      // Host render target path - as vertex.fetch_2d_as_3d.
+      bool fetch_2d_as_3d() const { return (fsi_only_bits >> 4) & 1; }
+      void set_fetch_2d_as_3d(bool value) {
+        fsi_only_bits =
+            (fsi_only_bits & ~uint32_t(1 << 4)) | (uint32_t(value) << 4);
+      }
       bool zpd_total() const { return fsi_no_blending_or_zpd_total != 0; }
       void set_zpd_total(bool value) {
         fsi_no_blending_or_zpd_total = uint32_t(value);
@@ -292,6 +311,14 @@ class SpirvShaderTranslator : public ShaderTranslator {
     // should be safe at least temporarily).
     kSysFlag_FSIDepthStencilEarlyWrite_Shift,
 
+    // Host render targets: whether color target N is k_2_10_10_10_FLOAT, which
+    // converts the color to 7e3 before blending. Its host float16 render target
+    // would blend whatever it's given.
+    kSysFlag_ConvertColor0To7e3_Shift,
+    kSysFlag_ConvertColor1To7e3_Shift,
+    kSysFlag_ConvertColor2To7e3_Shift,
+    kSysFlag_ConvertColor3To7e3_Shift,
+
     kSysFlag_Count,
 
     // For HostVertexShaderType kVertex, if fullDrawIndexUint32 is not
@@ -331,6 +358,7 @@ class SpirvShaderTranslator : public ShaderTranslator {
     kSysFlag_FSIStencilTest = 1u << kSysFlag_FSIStencilTest_Shift,
     kSysFlag_FSIDepthStencilEarlyWrite =
         1u << kSysFlag_FSIDepthStencilEarlyWrite_Shift,
+    kSysFlag_ConvertColor0To7e3 = 1u << kSysFlag_ConvertColor0To7e3_Shift,
   };
   static_assert(kSysFlag_Count <= 32, "Too many flags in the system constants");
 
@@ -482,7 +510,34 @@ class SpirvShaderTranslator : public ShaderTranslator {
     // to SNORM remap the alpha only where it's written, elsewhere it's only a
     // blend factor.
     float color_alpha_exp_bias[4];
+
+    // Host render targets: GetColorUnormMax of each color render target's
+    // format, or kColorUnormMaxFloat16.
+    uint32_t color_unorm_max[4];
   };
+
+  // For host render targets, the maximum of the RGB in the lower 16 bits and of
+  // the alpha in the upper of a fixed-point format the pixel shader converts
+  // the color to itself, 0 for other formats. Its conversion truncates to 23
+  // fractional bits and rounds half up, more precisely than the host's.
+  static uint32_t GetColorUnormMax(xenos::ColorRenderTargetFormat format) {
+    switch (format) {
+      case xenos::ColorRenderTargetFormat::k_8_8_8_8:
+        return 255 | (255 << 16);
+      case xenos::ColorRenderTargetFormat::k_2_10_10_10:
+        return 1023 | (3 << 16);
+      case xenos::ColorRenderTargetFormat::k_2_10_10_10_AS_10_10_10_10:
+        // The alpha has 10 bits too, the host render target only 2, which
+        // keep its rounding. The blending still takes all 10.
+        return 1023 | (1023 << 16);
+      default:
+        return 0;
+    }
+  }
+  // A 16-bit float render target drawn through its 16-bit unorm view, which
+  // takes the Xenos float16 bits as the quotient. In the lower 16 bits, and in
+  // the upper too with blue and alpha.
+  static constexpr uint32_t kColorUnormMaxFloat16 = 0xFFFF;
 
   // xenos_draw.glsli reads these fields from the system constants UBO at these
   // fixed std140 offsets, and ucode_interpreter.vs.slang the vertex index
@@ -594,6 +649,13 @@ class SpirvShaderTranslator : public ShaderTranslator {
     uint32_t max_geometry_shader_interpolators = 0;
 
     bool allow_float_contraction = false;
+
+    // A 2D fetch from a 3D or a stacked texture is a 3D fetch with Z from the
+    // third source component. Shaders always bind 3D textures for their 2D
+    // fetches too, and the modifications for draws having such a texture
+    // translate the 2D fetches as 3D ones. Not on the FSI path for pixel
+    // shaders, which has no modification bit left.
+    bool fetch_2d_as_3d = false;
   };
 
   SpirvShaderTranslator(const Features& features,
@@ -804,6 +866,21 @@ class SpirvShaderTranslator : public ShaderTranslator {
     return GetSpirvShaderModification();
   }
 
+  // Whether the shader binds 3D textures for its 2D fetches.
+  bool AreFetches2DAs3DPossible() const {
+    return features_.fetch_2d_as_3d &&
+           (!is_pixel_shader() || !edram_fragment_shader_interlock_);
+  }
+  // Whether the 2D fetches are translated as 3D ones.
+  bool AreFetches2DAs3D() const {
+    if (!AreFetches2DAs3DPossible()) {
+      return false;
+    }
+    Modification modification = GetSpirvShaderModification();
+    return is_pixel_shader() ? modification.pixel.fetch_2d_as_3d()
+                             : modification.vertex.fetch_2d_as_3d != 0;
+  }
+
   // The modification bit is shared with fsi_no_blending, so it only means
   // zpd_total on the host render target path.
   bool IsZpdTotal() const {
@@ -984,6 +1061,8 @@ class SpirvShaderTranslator : public ShaderTranslator {
   spv::Id RoundTowardZero(spv::Id rounded, spv::Id error, spv::Id a, spv::Id b);
   // Pack/unpack two floats as Xbox 360 extended-range float16, where exponent
   // 31 is a large finite value (up to +-131008), not Inf/NaN.
+  // The lanes version returns them in a uint2 rather than one uint.
+  spv::Id PackFloat16x2ExtendedRangeLanes(spv::Id float2_value);
   spv::Id PackFloat16x2ExtendedRange(spv::Id float2_value);
   spv::Id UnpackFloat16x2ExtendedRange(spv::Id packed_uint);
   // Conditionally discard the current fragment. Changes the build point.
@@ -1371,6 +1450,7 @@ class SpirvShaderTranslator : public ShaderTranslator {
     kSystemConstantTextureIntegerScaleBits,
     kSystemConstantParamGenWindowOffset,
     kSystemConstantColorAlphaExpBias,
+    kSystemConstantColorUnormMax,
   };
   spv::Id uniform_system_constants_;
   spv::Id uniform_float_constants_;
@@ -1469,6 +1549,9 @@ class SpirvShaderTranslator : public ShaderTranslator {
   // These are write-only and populated at the end of the shader from
   // output_or_var_fragment_data_.
   std::array<spv::Id, xenos::kMaxColorRenderTargets> output_fragment_data_;
+  // FBO only: the same color for the 2-bit alpha companion of a 7e3 render
+  // target, at location 4 + index.
+  std::array<spv::Id, xenos::kMaxColorRenderTargets> output_fragment_alpha_7e3_;
   // FBO only: RT0's index 1 output for dual-source blending.
   spv::Id output_fragment_data_rt0_blend_source_;
 

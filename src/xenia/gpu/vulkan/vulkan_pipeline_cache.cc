@@ -99,9 +99,10 @@ std::unique_ptr<SpirvShaderTranslator> VulkanPipelineCache::CreateTranslator()
   bool edram_fragment_shader_interlock =
       render_target_cache_.GetPath() ==
       RenderTargetCache::Path::kPixelShaderInterlock;
+  SpirvShaderTranslator::Features features(vulkan_device);
+  features.fetch_2d_as_3d = true;
   return std::make_unique<SpirvShaderTranslator>(
-      SpirvShaderTranslator::Features(vulkan_device),
-      render_target_cache_.msaa_2x_attachments_supported(),
+      features, render_target_cache_.msaa_2x_attachments_supported(),
       render_target_cache_.msaa_2x_no_attachments_supported(),
       edram_fragment_shader_interlock, precise_interpolation_,
       render_target_cache_.draw_resolution_scale_x(),
@@ -428,6 +429,8 @@ void VulkanPipelineCache::Shutdown() {
 
   // Destroy all pipelines.
   last_pipeline_ = nullptr;
+  late_bound_pipelines_.clear();
+  late_bound_sequence_max_ = 0;
   for (const auto& pipeline_pair : pipelines_) {
     if (pipeline_pair.second.pipeline != VK_NULL_HANDLE) {
       dfn.vkDestroyPipeline(device, pipeline_pair.second.pipeline, nullptr);
@@ -837,11 +840,13 @@ bool VulkanPipelineCache::ConfigurePipeline(
     creation_arguments.render_pass_key = render_pass_key;
     pipeline_pair.second.creation_pending.store(true,
                                                 std::memory_order_relaxed);
-    creation_queue_.Push(creation_arguments);
+    pipeline_pair.second.creation_sequence.store(
+        creation_queue_.Push(creation_arguments), std::memory_order_relaxed);
   } else {
     // Sync mode (no creation threads / async off / no pixel shader without
     // async_shader_skip_draws / storage warm-up / no stand-in allowed):
-    // translate on this thread and create the pipeline immediately.
+    // translate on this thread, then create the pipeline here, or with
+    // creation threads, queue it first for the submission to wait for.
     if (!vertex_shader_translated ||
         (pixel_shader && !pixel_shader_translated)) {
       if (!EnsureShadersTranslated(vertex_shader, pixel_shader)) {
@@ -865,8 +870,20 @@ bool VulkanPipelineCache::ConfigurePipeline(
         tessellation_control_shader;
     creation_arguments.render_pass = render_pass;
     creation_arguments.render_pass_key = render_pass_key;
-    if (!EnsurePipelineCreated(creation_arguments)) {
-      return false;
+    if (async_plan.late_bind) {
+      // Created on a creation thread while the submission is recorded, which
+      // waits for it in the end.
+      pipeline_pair.second.late_bound.store(true, std::memory_order_relaxed);
+      pipeline_pair.second.creation_pending.store(true,
+                                                  std::memory_order_relaxed);
+      pipeline_pair.second.creation_sequence.store(
+          creation_queue_.PushFirst(creation_arguments),
+          std::memory_order_relaxed);
+    } else {
+      CreationQueue::BusyScope busy_scope(creation_queue_);
+      if (!EnsurePipelineCreated(creation_arguments)) {
+        return false;
+      }
     }
   }
 
@@ -876,6 +893,32 @@ bool VulkanPipelineCache::ConfigurePipeline(
 }
 
 void VulkanPipelineCache::EndSubmission() {
+  // The submission binds them once its commands are executed. They're stored
+  // in the order the game drew them, so this waits for everything queued
+  // before them too, also creating it here.
+  if (!late_bound_pipelines_.empty()) {
+    uint64_t await_start = xe::Clock::QueryHostTickCount();
+    size_t awaited_count = 0;
+    for (Pipeline* pipeline : late_bound_pipelines_) {
+      if (pipeline->creation_pending.load(std::memory_order_acquire)) {
+        creation_queue_.AwaitStored(
+            [pipeline](const PipelineCreationArguments& request) {
+              return &request.pipeline->second == pipeline;
+            },
+            &guest_shader_cache_.translator());
+        ++awaited_count;
+      }
+    }
+    late_bound_pipelines_.clear();
+    late_bound_sequence_max_ = 0;
+    if (awaited_count) {
+      XELOGI("Awaited {} late bound pipelines for a submission, {:.2f} ms",
+             awaited_count,
+             double(xe::Clock::QueryHostTickCount() - await_start) * 1000.0 /
+                 double(xe::Clock::QueryHostTickFrequency()));
+    }
+  }
+
   if (shader_storage_file_flush_needed_ ||
       pipeline_storage_file_flush_needed_) {
     storage_writer_.RequestFlush(shader_storage_file_flush_needed_,
@@ -886,8 +929,8 @@ void VulkanPipelineCache::EndSubmission() {
 
   // Release placeholder pipelines the GPU is now done with.
   ProcessDeferredDestructions();
-  // Pipeline creation isn't awaited. Draws use a placeholder or skip until it's
-  // done.
+  // Other pipeline creation isn't awaited. Draws use a placeholder or skip
+  // until it's done.
   creation_queue_.Notify();
 }
 
@@ -897,6 +940,32 @@ void VulkanPipelineCache::ExpeditePipeline(Pipeline* pipeline) {
         return &request.pipeline->second == pipeline;
       },
       &guest_shader_cache_.translator());
+}
+
+bool VulkanPipelineCache::PrepareLateBoundPipeline(
+    Pipeline* pipeline, VulkanShader::VulkanTranslation* vertex_shader,
+    VulkanShader::VulkanTranslation* pixel_shader) {
+  // An async pipeline is queued with the shaders its creation thread is left
+  // to translate. An invalid shader fails the draw rather than have it wait
+  // for a pipeline that can't be created.
+  if (!EnsureShadersTranslated(vertex_shader, pixel_shader)) {
+    return false;
+  }
+  if (pipeline->late_bound.load(std::memory_order_acquire)) {
+    return true;
+  }
+  const PipelineLayoutProvider* pipeline_layout =
+      GetGuestGraphicsPipelineLayout(vertex_shader, pixel_shader);
+  if (!pipeline_layout) {
+    return false;
+  }
+  pipeline->pipeline_layout.store(pipeline_layout, std::memory_order_release);
+  pipeline->late_bound.store(true, std::memory_order_release);
+  creation_queue_.Prioritize(
+      [pipeline](const PipelineCreationArguments& request) {
+        return &request.pipeline->second == pipeline;
+      });
+  return true;
 }
 
 VkPipeline VulkanPipelineCache::CreateQueuedPipeline(
@@ -1055,8 +1124,7 @@ bool VulkanPipelineCache::TranslateAnalyzedShader(
 }
 
 void VulkanPipelineCache::TranslateShadersForStorage(
-    const std::set<std::pair<uint64_t, uint64_t>>& translations_needed,
-    bool edram_fsi_used) {
+    const std::set<std::pair<uint64_t, uint64_t>>& translations_needed) {
   uint64_t translation_start = xe::Clock::QueryHostTickCount();
 
   std::vector<std::pair<VulkanShader*, uint64_t>> translations_to_do;
@@ -1087,43 +1155,30 @@ void VulkanPipelineCache::TranslateShadersForStorage(
   std::atomic<size_t> translation_index{0};
   std::atomic<size_t> translations_completed{0};
 
-  const ui::vulkan::VulkanDevice* vulkan_device =
-      command_processor_.GetVulkanDevice();
-  bool msaa_2x_attachments =
-      render_target_cache_.msaa_2x_attachments_supported();
-  bool msaa_2x_no_attachments =
-      render_target_cache_.msaa_2x_no_attachments_supported();
-  uint32_t draw_res_x = render_target_cache_.draw_resolution_scale_x();
-  uint32_t draw_res_y = render_target_cache_.draw_resolution_scale_y();
-  bool precise_interpolation = precise_interpolation_;
+  auto translate_function = [this, &translations_to_do, &translation_index,
+                             &translations_completed]() {
+    // Each thread needs its own translator, configured like the runtime
+    // one so the shaders' bindings come out the same.
+    std::unique_ptr<SpirvShaderTranslator> translator =
+        guest_shader_cache_.CreateWorkerTranslator();
 
-  auto translate_function =
-      [this, &translations_to_do, &translation_index, &translations_completed,
-       vulkan_device, msaa_2x_attachments, msaa_2x_no_attachments,
-       edram_fsi_used, precise_interpolation, draw_res_x, draw_res_y]() {
-        // Each thread needs its own translator.
-        SpirvShaderTranslator translator(
-            SpirvShaderTranslator::Features(vulkan_device), msaa_2x_attachments,
-            msaa_2x_no_attachments, edram_fsi_used, precise_interpolation,
-            draw_res_x, draw_res_y);
-
-        while (true) {
-          size_t index = translation_index.fetch_add(1);
-          if (index >= translations_to_do.size()) {
-            break;
-          }
-          VulkanShader* shader = translations_to_do[index].first;
-          uint64_t modification = translations_to_do[index].second;
-          VulkanShader::VulkanTranslation* translation =
-              static_cast<VulkanShader::VulkanTranslation*>(
-                  shader->GetTranslation(modification));
-          if (translation && !translation->is_translated()) {
-            if (TranslateAnalyzedShader(translator, *translation)) {
-              translations_completed.fetch_add(1);
-            }
-          }
+    while (true) {
+      size_t index = translation_index.fetch_add(1);
+      if (index >= translations_to_do.size()) {
+        break;
+      }
+      VulkanShader* shader = translations_to_do[index].first;
+      uint64_t modification = translations_to_do[index].second;
+      VulkanShader::VulkanTranslation* translation =
+          static_cast<VulkanShader::VulkanTranslation*>(
+              shader->GetTranslation(modification));
+      if (translation && !translation->is_translated()) {
+        if (TranslateAnalyzedShader(*translator, *translation)) {
+          translations_completed.fetch_add(1);
         }
-      };
+      }
+    }
+  };
 
   size_t thread_count = 0;
   if (cvars::vulkan_pipeline_creation_threads != 0) {
@@ -1547,6 +1602,14 @@ bool VulkanPipelineCache::ArePipelineRequirementsMet(
           RenderTargetCache::Path::kHostRenderTargets &&
       SpirvShaderTranslator::Modification(description.pixel_shader_modification)
           .pixel.rt0_dual_source_blend) {
+    return false;
+  }
+
+  // Possibly in pipeline storage from another device.
+  if ((description.render_pass_key.alpha_7e3_companions &&
+       !render_target_cache_.alpha_7e3_companions_supported()) ||
+      (description.render_pass_key.color_float16_as_unorm16 &&
+       !render_target_cache_.float16_as_unorm16_supported())) {
     return false;
   }
 
@@ -2172,10 +2235,13 @@ bool VulkanPipelineCache::EnsurePipelineCreated(
   color_blend_state.sType =
       VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
   VkPipelineColorBlendAttachmentState
-      color_blend_attachments[xenos::kMaxColorRenderTargets] = {};
+      color_blend_attachments[2 * xenos::kMaxColorRenderTargets] = {};
   if (!edram_fragment_shader_interlock) {
     uint32_t color_rts_used =
         description.render_pass_key.depth_and_color_used >> 1;
+    uint32_t alpha_7e3_companions =
+        VulkanRenderTargetCache::GetAlpha7e3Companions(
+            description.render_pass_key);
     {
       static constexpr VkBlendFactor kBlendFactorMap[] = {
           VK_BLEND_FACTOR_ZERO,
@@ -2290,6 +2356,36 @@ bool VulkanPipelineCache::EnsurePipelineCreated(
       }
     }
     color_blend_state.attachmentCount = 32 - xe::lzcnt(color_rts_used);
+    // The 2-bit alpha companions blend the alpha like their render targets,
+    // where the shader writes them.
+    uint32_t shader_alpha_7e3_companions =
+        fragment_shader_override == VK_NULL_HANDLE
+            ? SpirvShaderTranslator::Modification(
+                  description.pixel_shader_modification)
+                  .pixel.alpha_7e3_companions()
+            : 0;
+    uint32_t alpha_7e3_companions_remaining = alpha_7e3_companions;
+    uint32_t alpha_7e3_companion_index;
+    while (xe::bit_scan_forward(alpha_7e3_companions_remaining,
+                                &alpha_7e3_companion_index)) {
+      alpha_7e3_companions_remaining &=
+          ~(uint32_t(1) << alpha_7e3_companion_index);
+      VkPipelineColorBlendAttachmentState& companion_blend_attachment =
+          color_blend_attachments[xenos::kMaxColorRenderTargets +
+                                  alpha_7e3_companion_index];
+      companion_blend_attachment =
+          color_blend_attachments[alpha_7e3_companion_index];
+      companion_blend_attachment.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+      companion_blend_attachment.dstColorBlendFactor = VK_BLEND_FACTOR_ZERO;
+      companion_blend_attachment.colorBlendOp = VK_BLEND_OP_ADD;
+      if (!(shader_alpha_7e3_companions &
+            (uint32_t(1) << alpha_7e3_companion_index))) {
+        companion_blend_attachment.colorWriteMask = 0;
+      }
+      companion_blend_attachment.colorWriteMask &= VK_COLOR_COMPONENT_A_BIT;
+      color_blend_state.attachmentCount =
+          xenos::kMaxColorRenderTargets + alpha_7e3_companion_index + 1;
+    }
     color_blend_state.pAttachments = color_blend_attachments;
   }
 
@@ -2342,7 +2438,7 @@ bool VulkanPipelineCache::EnsurePipelineCreated(
 
   // Dynamic rendering support (VK_KHR_dynamic_rendering / Vulkan 1.3).
   VkPipelineRenderingCreateInfo pipeline_rendering_create_info = {};
-  VkFormat color_attachment_formats[xenos::kMaxColorRenderTargets] = {};
+  VkFormat color_attachment_formats[2 * xenos::kMaxColorRenderTargets] = {};
   bool use_dynamic_rendering = cvars::vulkan_dynamic_rendering &&
                                vulkan_device->properties().dynamicRendering;
 
@@ -2353,15 +2449,21 @@ bool VulkanPipelineCache::EnsurePipelineCreated(
         creation_arguments.render_pass_key;
 
     // Set up color attachment formats.
-    xenos::ColorRenderTargetFormat color_formats[] = {
-        key.color_0_view_format, key.color_1_view_format,
-        key.color_2_view_format, key.color_3_view_format};
     uint32_t color_attachment_count = 0;
     for (uint32_t i = 0; i < xenos::kMaxColorRenderTargets; ++i) {
       if (key.depth_and_color_used & (1 << (1 + i))) {
         color_attachment_formats[i] =
-            render_target_cache_.GetColorVulkanFormat(color_formats[i]);
+            render_target_cache_.GetRenderPassColorVulkanFormat(key, i);
         color_attachment_count = i + 1;
+      }
+    }
+    uint32_t alpha_7e3_companions =
+        VulkanRenderTargetCache::GetAlpha7e3Companions(key);
+    for (uint32_t i = 0; i < xenos::kMaxColorRenderTargets; ++i) {
+      if (alpha_7e3_companions & (uint32_t(1) << i)) {
+        color_attachment_formats[xenos::kMaxColorRenderTargets + i] =
+            VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+        color_attachment_count = xenos::kMaxColorRenderTargets + i + 1;
       }
     }
     pipeline_rendering_create_info.colorAttachmentCount =
@@ -2610,9 +2712,9 @@ void VulkanPipelineCache::InitializeShaderStorage(
                               ucode_data_hash);
           },
           // Shader translate callback - handles parallel translation.
-          [this, edram_fsi_used](const std::set<std::pair<uint64_t, uint64_t>>
-                                     & translations_needed) {
-            TranslateShadersForStorage(translations_needed, edram_fsi_used);
+          [this](const std::set<std::pair<uint64_t, uint64_t>>
+                     & translations_needed) {
+            TranslateShadersForStorage(translations_needed);
           },
           pipeline_stored_descriptions)) {
     if (completion_callback) {
@@ -2680,10 +2782,8 @@ void VulkanPipelineCache::InitializeShaderStorage(
 
   if (ReplayStoredPipelines(
           pipeline_stored_descriptions,
-          [this](const PipelineStoredDescription& pipeline_stored_description,
-                 Shader*& vertex_shader) {
-            return QueueStoredPipeline(pipeline_stored_description,
-                                       vertex_shader);
+          [this](const PipelineStoredDescription& pipeline_stored_description) {
+            return QueueStoredPipeline(pipeline_stored_description);
           })) {
     creation_queue_.FinishWarmUp(blocking, &guest_shader_cache_.translator(),
                                  completion_callback);
@@ -2696,8 +2796,7 @@ void VulkanPipelineCache::InitializeShaderStorage(
 }
 
 const char* VulkanPipelineCache::QueueStoredPipeline(
-    const PipelineStoredDescription& pipeline_stored_description,
-    Shader*& vertex_shader_out) {
+    const PipelineStoredDescription& pipeline_stored_description) {
   const PipelineDescription& pipeline_description =
       pipeline_stored_description.description;
 
@@ -2822,7 +2921,6 @@ const char* VulkanPipelineCache::QueueStoredPipeline(
   // Nothing is drawing these yet, so they publish as they are built.
   pipeline_pair.second.creation_pending.store(true, std::memory_order_relaxed);
   creation_queue_.PushUnordered(creation_arguments);
-  vertex_shader_out = vertex_shader;
   return nullptr;
 }
 

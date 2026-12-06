@@ -30,6 +30,8 @@ class XLiveBaseApp : public App {
 
   X_HRESULT DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
                                 uint32_t buffer_length) override;
+  void FinishRequest(uint32_t message, uint32_t buffer_ptr,
+                     uint32_t buffer_length) override;
 
  private:
   // The address of argument |index| of an in-process call: of its value, or
@@ -39,6 +41,7 @@ class XLiveBaseApp : public App {
 
   // Live requests by their tasks.
   X_HRESULT XStringVerify(uint32_t task_ptr);
+  X_HRESULT XStorageEnumerate(uint32_t task_ptr);
   X_HRESULT XInviteSend(uint32_t task_ptr);
 
   X_HRESULT XInviteGetAcceptedInfo(uint32_t args_ptr);

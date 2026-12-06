@@ -83,6 +83,10 @@ class GuestSpirvShaderCache {
     // second output (dual-source blending).
     virtual bool CanUndoFixed16RemapForBlending(
         xenos::ColorRenderTargetFormat format) const = 0;
+
+    // The color render targets with a 2-bit alpha companion in the render
+    // pass of the last render target update.
+    virtual uint32_t alpha_7e3_companions() const { return 0; }
   };
 
   GuestSpirvShaderCache(Host& host, const RegisterFile& register_file,
@@ -161,6 +165,10 @@ class GuestSpirvShaderCache {
   // without a dependency cycle.
 
  private:
+  // Whether a 2D fetch of the shader is from a 3D or a stacked texture, so the
+  // modification has to translate 2D fetches as 3D ones.
+  bool IsFetch2DFrom3D(const Shader& shader) const;
+
   Host& host_;
   const RegisterFile& register_file_;
   const RenderTargetCache& render_target_cache_;

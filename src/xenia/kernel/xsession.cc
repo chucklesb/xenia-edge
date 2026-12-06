@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cstring>
 #include <span>
+#include <tuple>
 
 #include "xenia/base/logging.h"
 #include "xenia/emulator.h"
@@ -218,7 +219,10 @@ void XSession::Join(uint32_t count, uint32_t xuids_ptr,
     } else if (xuids_ptr) {
       member.xuid = xe::load_and_swap<uint64_t>(
           memory()->TranslateVirtual(xuids_ptr + i * 8));
-      member.user_index = XUserIndexNone;
+      // A signed-in user's XUID joins them as a local member.
+      const uint8_t local =
+          xam->profile_manager()->GetUserIndexAssignedToProfile(member.xuid);
+      member.user_index = local < XUserMaxUserCount ? local : XUserIndexNone;
     } else {
       return;
     }
@@ -286,21 +290,7 @@ X_RESULT XSession::GetInvitationData(KernelState* kernel_state,
       return X_E_INVALIDARG;
     }
     *info = session->info_;
-    const uint32_t flags = session->flags_;
-    if (flags & SessionFlags::INVITES_DISABLED ||
-        !(flags & SessionFlags::PEER_NETWORK) || !session->game_type_ ||
-        (session->state_ == kInGame &&
-         flags & (SessionFlags::JOIN_IN_PROGRESS_DISABLED |
-                  SessionFlags::ARBITRATION))) {
-      // Friends can't join it.
-      return 0x80155203;
-    }
-    const auto [used_public, used_private] = session->UsedSlots();
-    if (used_public + used_private >=
-        session->max_public_slots_ + session->max_private_slots_) {
-      return 0x80155202;  // X_ONLINE_E_SESSION_FULL
-    }
-    return X_ERROR_SUCCESS;
+    return xam::SessionInviteError(session->DescribePresence());
   }
   return 0x80155200;  // X_ONLINE_E_SESSION_NOT_FOUND
 }
@@ -568,7 +558,8 @@ xam::SessionDescription XSession::Describe() const {
   if (!profile || !database || !database->IsValid()) {
     return session;
   }
-  // The title's matchmaking contexts and properties as the host set them.
+  // The title's matchmaking contexts, at its defaults where the host hasn't set
+  // them, and the properties the host set.
   const auto schema = database->GetMatchmakingCollection();
   const auto* tracker = xam->user_tracker();
   for (uint32_t id : schema.contexts) {
@@ -579,8 +570,10 @@ xam::SessionDescription XSession::Describe() const {
       // The mode follows the creator's context while the session is in the
       // lobby.
       value = state_ == kLobby ? CreatorContext(id) : game_mode_;
-    } else {
-      value = tracker->GetUserContext(profile->xuid(), id);
+    } else if (const auto set = tracker->GetUserContext(profile->xuid(), id)) {
+      value = set;
+    } else if (const auto context = database->GetContext(id)) {
+      value = context->default_value;
     }
     if (value) {
       session.attributes.push_back({id, *value, {}});
@@ -619,13 +612,28 @@ void XSession::UpdateListing() {
   // Searches find only matchmaking sessions with public slots. Only those are
   // listed where anyone with the title reads them, keys included.
   std::optional<net::secure::SessionSlots> slots;
+  net::secure::ListingAttributes attributes;
   if ((flags_ & SessionFlags::MATCHMAKING) && max_public_slots_) {
     slots = net::secure::SessionSlots{
         session.open_public_slots, session.open_private_slots,
         session.filled_public_slots, session.filled_private_slots};
+    const auto* database = kernel_state_->emulator()->game_info_database();
+    attributes = xam::PublicAttributes(
+        game_type_, session.attributes,
+        [&](uint32_t id) {
+          return database ? database->GetAttributeName(id) : std::string();
+        },
+        [&](uint32_t id, uint32_t value) {
+          return database ? database->GetContextValueName(id, value)
+                          : std::string();
+        },
+        [&](uint32_t id) {
+          return database && database->NamesContextValues(id);
+        });
   }
   const uint32_t error =
-      directory->Advertise(info_.session_id, SerializeSession(session), slots);
+      directory->Advertise(info_.session_id, SerializeSession(session), slots,
+                           std::move(attributes));
   if (error) {
     XELOGW("XSession: the Live directory can't list the session, error {}",
            error);
@@ -659,23 +667,31 @@ void XSession::UpdatePresence() {
       xam::LeavePresenceSession(kernel_state_, user, info_.session_id);
     }
   }
+  const auto session = DescribePresence();
+  const uint32_t state = xam::SessionPresenceState(session);
+  const bool invitable = !xam::SessionInviteError(session);
+  xam::SessionInfo info;
+  std::memcpy(info.data(), &info_, sizeof(info_));
+  for (uint32_t user : users) {
+    xam::SetPresenceSession(
+        kernel_state_, user, info, state, invitable,
+        session.filled_public_slots + session.filled_private_slots,
+        session.max_public_slots + session.max_private_slots);
+  }
+  presence_users_ = std::move(users);
+}
+
+xam::PresenceSession XSession::DescribePresence() const {
   xam::PresenceSession session;
   session.flags = flags_;
   session.in_progress = state_ == kInGame;
   session.deleted = state_ == kDeleted;
   session.max_public_slots = max_public_slots_;
-  session.filled_public_slots = UsedSlots().first;
+  session.max_private_slots = max_private_slots_;
+  std::tie(session.filled_public_slots, session.filled_private_slots) =
+      UsedSlots();
   session.game_type = game_type_;
-  const uint32_t state = xam::SessionPresenceState(session);
-  xam::SessionInfo info;
-  std::memcpy(info.data(), &info_, sizeof(info_));
-  const auto [filled_public, filled_private] = UsedSlots();
-  for (uint32_t user : users) {
-    xam::SetPresenceSession(kernel_state_, user, info, state,
-                            filled_public + filled_private,
-                            max_public_slots_ + max_private_slots_);
-  }
-  presence_users_ = std::move(users);
+  return session;
 }
 
 uint32_t XSession::CreatorContext(uint32_t id) const {
