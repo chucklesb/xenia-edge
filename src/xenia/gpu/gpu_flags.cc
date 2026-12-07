@@ -240,10 +240,10 @@ DEFINE_bool(
 
 DEFINE_bool(
     readback_resolve_half_pixel_offset, true,
-    "When resolution scaling is active, read back the sample at the center of "
-    "each scaled pixel block instead of the top-left one. The center one is "
-    "the closest to the 1x pixel, which guest code deriving data from pixel "
-    "positions relies on.",
+    "When resolution scaling is active, read back the first sample past the "
+    "center of each scaled pixel block instead of the top-left one. It is the "
+    "closest to the 1x pixel center that guest code rounding pixel positions "
+    "down still places in that pixel.",
     "GPU");
 UPDATE_from_bool(readback_resolve_half_pixel_offset, 2026, 12, 6, 14, false);
 
@@ -280,9 +280,10 @@ DEFINE_bool(
 
 DEFINE_bool(texture_point_snap, false,
             "Snap normalized point sampled 2D texture coordinates to texel "
-            "centers, and pick the guest texel when the resolution is scaled. "
-            "Fixes texture seams in titles that use virtual textures, e.g. "
-            "idTech 5, but may cause rendering issues in other titles.",
+            "centers and pick the texel the guest pixel center samples when "
+            "the resolution is scaled. Fixes exploding characters in Dragon's "
+            "Dogma at 3x and 4x resolution scaling but may cause rendering "
+            "issues in other titles.",
             "GPU");
 
 DEFINE_bool(texture_border_color_frac, true,

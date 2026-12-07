@@ -9,6 +9,8 @@
 
 #include "xenia/gpu/texture_cache.h"
 
+#include <algorithm>
+
 #include "xenia/base/clock.h"
 #include "xenia/base/cvar.h"
 #include "xenia/base/logging.h"
@@ -25,6 +27,11 @@ DEFINE_bool(log_samplers, false,
 DEFINE_bool(log_texture_loads, false,
             "Log every texture upload with its guest key and the load "
             "shader the backend picked for it.",
+            "GPU.Debug");
+
+DEFINE_bool(log_texture_scaling_skips, false,
+            "Log each texture over resolution-scaled resolve data that is "
+            "loaded at 1x, with the reason.",
             "GPU.Debug");
 
 DEFINE_int32(
@@ -143,6 +150,8 @@ TextureCache::TextureCache(const RegisterFile& register_file,
     std::memset(scaled_resolve_pages_l2_, 0, sizeof(scaled_resolve_pages_l2_));
     scaled_resolve_page_pixel_sizes_log2_ = std::unique_ptr<uint8_t[]>(
         new uint8_t[SharedMemory::kBufferSize >> 12]());
+    scaled_resolve_page_sequences_ = std::unique_ptr<uint32_t[]>(
+        new uint32_t[SharedMemory::kBufferSize >> 12]());
     scaled_resolve_global_watch_handle_ = shared_memory.RegisterGlobalWatch(
         ScaledResolveGlobalWatchCallbackThunk, this);
   }
@@ -326,6 +335,8 @@ void TextureCache::MarkRangeAsResolved(uint32_t start_unscaled,
     if (resolution_scaled) {
       std::memset(scaled_resolve_page_pixel_sizes_log2_.get() + page_first,
                   int(pixel_size_log2), page_last - page_first + 1);
+      std::fill_n(scaled_resolve_page_sequences_.get() + page_first,
+                  page_last - page_first + 1, ++scaled_resolve_sequence_);
     }
     for (uint32_t i = block_first; i <= block_last; ++i) {
       uint32_t add_bits = UINT32_MAX;
@@ -784,8 +795,12 @@ void TextureCache::DestroyAllTextures(bool from_destructor) {
 TextureCache::Texture* TextureCache::FindOrCreateTexture(TextureKey key) {
   SCOPE_profile_cpu_f("gpu");
   // Check if the texture is a scaled resolve texture.
+  enum class ScalingSkip { kNone, kFormat, k3D, kStackedTable, kPixelSize };
+  ScalingSkip scaling_skip = ScalingSkip::kNone;
+  uint32_t newest_pixel_size_log2 = UINT32_MAX;
+  bool scaled_resolve_supported = IsScaledResolveSupportedForFormat(key);
   if (IsDrawResolutionScaled() && key.tiled &&
-      IsScaledResolveSupportedForFormat(key)) {
+      (scaled_resolve_supported || cvars::log_texture_scaling_skips)) {
     texture_util::TextureGuestLayout scaled_resolve_guest_layout =
         key.GetGuestLayout();
     uint32_t base_length =
@@ -796,14 +811,65 @@ TextureCache::Texture* TextureCache::FindOrCreateTexture(TextureKey key) {
         (mips_length &&
          IsRangeScaledResolved(key.mip_page << 12, mips_length))) {
       uint32_t bytes_per_block = FormatInfo::Get(key.format)->bytes_per_block();
-      if (!IsScaledResolvePixelSizeMatchRequired() ||
-          (AreScaledResolvePixelsOfSize(key.base_page << 12, base_length,
-                                        bytes_per_block) &&
-           AreScaledResolvePixelsOfSize(key.mip_page << 12, mips_length,
-                                        bytes_per_block))) {
+      // Pages left from older resolves, such as past the end of a narrower
+      // one, hold stale data, so the newest resolve decides.
+      uint32_t newest_sequence = 0;
+      FindNewestScaledResolve(key.base_page << 12, base_length, newest_sequence,
+                              newest_pixel_size_log2);
+      FindNewestScaledResolve(key.mip_page << 12, mips_length, newest_sequence,
+                              newest_pixel_size_log2);
+      if (!scaled_resolve_supported) {
+        scaling_skip = ScalingSkip::kFormat;
+      } else if (!CanLoadScaledResolvesAt1x()) {
         key.scaled_resolve = 1;
+      } else {
+        if (key.dimension == xenos::DataDimension::k3D ||
+            (key.dimension == xenos::DataDimension::k2DOrStacked &&
+             key.GetDepthOrArraySize() > 1)) {
+          ScaledResolveVolume& volume =
+              scaled_resolve_volumes_[key.base_page << 12];
+          volume.width = std::max(volume.width, key.GetWidth());
+          volume.height = std::max(volume.height, key.GetHeight());
+          if (scaled_resolve_volumes_.size() > kMaxScaledResolveVolumes) {
+            scaled_resolve_volumes_.clear();
+          }
+        }
+        if (key.dimension == xenos::DataDimension::k3D) {
+          scaling_skip = ScalingSkip::k3D;
+        } else if (key.dimension == xenos::DataDimension::k2DOrStacked &&
+                   key.GetDepthOrArraySize() > 1 &&
+                   AreScaledResolvePagesFromOneResolve(
+                       key.base_page << 12,
+                       (key.base_page << 12) + scaled_resolve_guest_layout.base
+                                                   .array_slice_stride_bytes)) {
+          // Slices written by one resolve are a table built in slices.
+          scaling_skip = ScalingSkip::kStackedTable;
+        } else if ((UINT32_C(1) << newest_pixel_size_log2) != bytes_per_block) {
+          scaling_skip = ScalingSkip::kPixelSize;
+        } else {
+          key.scaled_resolve = 1;
+        }
       }
     }
+  }
+  if (scaling_skip != ScalingSkip::kNone && cvars::log_texture_scaling_skips &&
+      logged_scaling_skips_.insert(key).second) {
+    const char* reason = "the newest resolve under it has another pixel size";
+    if (scaling_skip == ScalingSkip::kFormat) {
+      reason = "its format can't be loaded scaled";
+    } else if (scaling_skip == ScalingSkip::k3D) {
+      reason = "it's 3D";
+    } else if (scaling_skip == ScalingSkip::kStackedTable) {
+      reason = "one resolve wrote its first two slices";
+    }
+    XELOGI(
+        "log_texture_scaling_skips: {}x{}x{} {} {} texture at 0x{:08X} with "
+        "{}-byte elements loaded at 1x over scaled resolve data with {}-byte "
+        "newest pixels, as {}",
+        key.GetWidth(), key.GetHeight(), key.GetDepthOrArraySize(),
+        key.GetLogDimensionName(), FormatInfo::GetName(key.format),
+        key.base_page << 12, FormatInfo::Get(key.format)->bytes_per_block(),
+        UINT32_C(1) << newest_pixel_size_log2, reason);
   }
 
   uint32_t host_width = key.GetWidth();
@@ -1359,14 +1425,35 @@ void TextureCache::GetScaledResolveRuns(
   });
 }
 
-bool TextureCache::AreScaledResolvePixelsOfSize(uint32_t start_unscaled,
-                                                uint32_t length_unscaled,
-                                                uint32_t pixel_size) {
-  return !ForEachScaledResolvePage(
-      start_unscaled, length_unscaled, [&](uint32_t page) {
-        return (UINT32_C(1) << scaled_resolve_page_pixel_sizes_log2_[page]) ==
-               pixel_size;
-      });
+bool TextureCache::AreScaledResolvePagesFromOneResolve(uint32_t address_a,
+                                                       uint32_t address_b) {
+  if (!IsDrawResolutionScaled() || address_a >= SharedMemory::kBufferSize ||
+      address_b >= SharedMemory::kBufferSize) {
+    return false;
+  }
+  uint32_t page_a = address_a >> 12;
+  uint32_t page_b = address_b >> 12;
+  auto global_lock = global_critical_region_.Acquire();
+  return ((scaled_resolve_pages_[page_a >> 5] >> (page_a & 31)) & 1) &&
+         ((scaled_resolve_pages_[page_b >> 5] >> (page_b & 31)) & 1) &&
+         scaled_resolve_page_sequences_[page_a] ==
+             scaled_resolve_page_sequences_[page_b];
+}
+
+void TextureCache::FindNewestScaledResolve(uint32_t start_unscaled,
+                                           uint32_t length_unscaled,
+                                           uint32_t& sequence,
+                                           uint32_t& pixel_size_log2) {
+  ForEachScaledResolvePage(start_unscaled, length_unscaled, [&](uint32_t page) {
+    // Compared as a difference to survive the sequence number wrapping.
+    uint32_t page_sequence = scaled_resolve_page_sequences_[page];
+    if (pixel_size_log2 == UINT32_MAX ||
+        int32_t(page_sequence - sequence) > 0) {
+      sequence = page_sequence;
+      pixel_size_log2 = scaled_resolve_page_pixel_sizes_log2_[page];
+    }
+    return true;
+  });
 }
 
 void TextureCache::ScaledResolveGlobalWatchCallbackThunk(

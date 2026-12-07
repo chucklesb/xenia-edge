@@ -1368,11 +1368,11 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
         level_guest_z_extent_texels;
     host_buffer_size += level_host_layout.slice_size_bytes * array_size;
   }
-  // Textures over scaled resolve data not loaded scaled, such as packed-block
-  // ones and ones with another element size than the resolved pixels, are
-  // loaded at 1x from a copy of their memory placed after the host data in the
-  // scratch buffer, with one sample of each resolved pixel written over the
-  // scaled pages.
+  // Textures over scaled resolve data not loaded scaled, such as packed-block,
+  // 3D, stacked tables and ones with another element size than the resolved
+  // pixels, are loaded at 1x from a copy of their memory placed after the host
+  // data in the scratch buffer, with one sample of each resolved pixel written
+  // over the scaled pages.
   struct NativeSource {
     uint32_t guest_address = 0;
     uint32_t guest_size = 0;
@@ -1680,9 +1680,9 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
         scratch_buffer_acquisition.SetAccessMask(VK_ACCESS_SHADER_WRITE_BIT),
         VK_ACCESS_SHADER_WRITE_BIT);
     command_processor_.SubmitBarriers(true);
-    // Guest math rounding positions down can take a pixel's top-left sample,
-    // which is before the 1x pixel center, into the previous pixel. The center
-    // sample is the closest to 1x.
+    // Guest math rounding positions down can take a sample at or before the 1x
+    // pixel center into the previous pixel, so the first one past the center
+    // is kept.
     uint32_t scale_area = draw_resolution_scale_x() * draw_resolution_scale_y();
     for (const NativeSource& native_source : native_sources) {
       for (const ScaledResolveRun& run : native_source.runs) {
