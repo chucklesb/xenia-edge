@@ -178,6 +178,10 @@ class TextureCache {
   bool IsActiveScaledColorTextureLargerThan(uint32_t fetch_constant_mask,
                                             uint32_t width,
                                             uint32_t height) const;
+  // Textures in the mask, as of the latest RequestTextures call, that are 2D,
+  // loaded scaled from resolve data, and width x height.
+  uint32_t GetActiveScaledTexturesSized(uint32_t fetch_constant_mask,
+                                        uint32_t width, uint32_t height) const;
   bool IsActiveTextureResolutionScaled(uint32_t fetch_constant_index) const {
     const TextureBinding* binding =
         GetValidTextureBinding(fetch_constant_index);
@@ -744,6 +748,11 @@ class TextureCache {
   virtual void UpdateTextureBindingsImpl(uint32_t fetch_constant_mask) {}
 
  private:
+  // The key of the texture, as of the latest RequestTextures call, if it's
+  // loaded scaled from resolve data.
+  const TextureKey* GetActiveScaledResolveTextureKey(
+      uint32_t fetch_constant_index) const;
+
   void UpdateTexturesTotalHostMemoryUsage(uint64_t add, uint64_t subtract);
 
   // Shared memory callback for texture data invalidation.
@@ -804,6 +813,11 @@ class TextureCache {
   // Clears the scaled marks of the pages, returning whether any was set. Under
   // global_critical_region_.
   bool UnmarkScaledResolvePages(uint32_t page_first, uint32_t page_last);
+  // Whether any page within the range was last written by a resolve at native
+  // resolution.
+  bool IsRangeNativeResolved(uint32_t start_unscaled, uint32_t length_unscaled);
+  // Under global_critical_region_.
+  void UnmarkNativeResolvePages(uint32_t page_first, uint32_t page_last);
 
   const RegisterFile& register_file_;
   SharedMemory& shared_memory_;
@@ -822,6 +836,9 @@ class TextureCache {
   // >> 12 for 4 KB pages, >> 5 for uint32_t level 1 bits, >> 6 for uint64_t
   // level 2 bits.
   uint64_t scaled_resolve_pages_l2_[SharedMemory::kBufferSize >> (12 + 5 + 6)];
+  // Bit vector of the 4 KB pages whose newest resolve was done at native
+  // resolution, so only shared memory holds it.
+  std::unique_ptr<uint32_t[]> native_resolve_pages_;
   // Pixel size log2 and sequence number of the resolve whose scaled data each
   // page contains.
   std::unique_ptr<uint8_t[]> scaled_resolve_page_pixel_sizes_log2_;
