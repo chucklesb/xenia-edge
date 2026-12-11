@@ -96,6 +96,9 @@ void COMMAND_PROCESSOR::ExecuteIndirectBuffer(uint32_t ptr,
     // chiplets l3
     reader_.BeginPrefetchedRead<swcache::PrefetchTag::Level2>(
         COMMAND_PROCESSOR::GetCurrentRingReadCount());
+    // Nothing is executed once the worker is stopping. That cuts a
+    // WAIT_REG_MEM short and the commands after one rely on what it waited
+    // for.
     do {
       if (COMMAND_PROCESSOR::ExecutePacket()) {
         continue;
@@ -105,7 +108,7 @@ void COMMAND_PROCESSOR::ExecuteIndirectBuffer(uint32_t ptr,
         assert_always();
         break;
       }
-    } while (reader_.read_count());
+    } while (reader_.read_count() && worker_running_);
 
     trace_writer_.WriteIndirectBufferEnd();
     reader_ = old_reader;
@@ -1020,10 +1023,15 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_WAIT_REG_MEM(
       if (wait >= 0x100) {
         PrepareForWait();
         if (cvars::guest_display_refresh_cap) {
-          // Fixed rate vblank mode. The guest's vblank callback may write what
-          // is polled, so it ends the wait early.
-          xe::threading::NanoWait(wait_reg_mem_event_.get(),
-                                  int64_t(wait / 0x100) * 1000000);
+          int64_t wait_ns = int64_t(wait / 0x100) * 1000000;
+          // The guest may write what is polled once a held-back signal is
+          // performed so the wait is for the submission the signal is held
+          // for. Without one the guest's vblank callback may write what is
+          // polled in the fixed rate vblank mode so it ends the wait early.
+          if (!COMMAND_PROCESSOR::AwaitHeldSignalWithTimeout(
+                  uint64_t(wait_ns))) {
+            xe::threading::NanoWait(wait_reg_mem_event_.get(), wait_ns);
+          }
         }
         // Unlimited vblank mode (guest_display_refresh_cap=false) - spin since
         // counter updates rapidly
@@ -1867,6 +1875,7 @@ uint32_t COMMAND_PROCESSOR::ExecutePrimaryBuffer(uint32_t read_index,
   const uint32_t writeback_stride =
       read_ptr_update_freq_ * uint32_t(sizeof(uint32_t));
   uint32_t remaining_at_writeback = remaining;
+  // Stops with the worker like ExecuteIndirectBuffer.
   do {
     if (!COMMAND_PROCESSOR::ExecutePacket()) {
       // This probably should be fatal - but we're going to continue anyways.
@@ -1894,7 +1903,7 @@ uint32_t COMMAND_PROCESSOR::ExecutePrimaryBuffer(uint32_t read_index,
       }
       remaining_at_writeback = remaining;
     }
-  } while (remaining);
+  } while (remaining && worker_running_);
 
   COMMAND_PROCESSOR::OnPrimaryBufferEnd();
 

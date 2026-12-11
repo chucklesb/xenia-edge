@@ -402,6 +402,11 @@ class VulkanCommandProcessor final : public CommandProcessor {
   void AwaitMemexportSubmission(uint64_t submission) {
     CheckSubmissionCompletionAndDeviceLoss(submission);
   }
+  bool AwaitSubmissionForHeldSignalsWithTimeout(uint64_t submission,
+                                                uint64_t timeout_ns) override;
+  // Copies export output a draw has written to the shared memory buffer into
+  // the host buffer. Ends the render pass.
+  void CopyMemexportRangeToHostBuffer(uint32_t base_bytes, uint32_t size_bytes);
   // Without the host buffer or zero-copy, export output reaches guest RAM only
   // through the staging copy, which a wait makes.
   bool CanHoldSignalsForMemexport() const {
@@ -574,6 +579,11 @@ class VulkanCommandProcessor final : public CommandProcessor {
   // clearing and stopping capturing. Returns whether the submission was done
   // successfully, if it has failed, leaves it open.
   bool EndSubmission(bool is_swap);
+  // Ends the submission being recorded once it holds enough draws and the host
+  // GPU is about to run out of queued work, so the GPU executes them while the
+  // rest of a ring buffer burst is recorded. A burst grows with how far the
+  // guest is ahead, and can hold most of a frame.
+  void EndSubmissionIfGpuStarved();
   bool AwaitAllQueueOperationsCompletion() {
     CheckSubmissionCompletionAndDeviceLoss(GetCurrentSubmission());
     return !submission_open_ &&
