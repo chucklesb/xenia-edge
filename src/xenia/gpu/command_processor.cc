@@ -88,7 +88,7 @@ DEFINE_bool(
     "GPU");
 
 DEFINE_bool(
-    occlusion_query_viz, false,
+    occlusion_query_viz, true,
     "Enables VIZ_QUERY (VIZ) visibility tests for draws with a VIZ token. "
     "VIZ is the 360's version of conditional rendering / predication queries.\n"
     "Titles mostly use it to combat overdraw, but it can also be used for "
@@ -99,6 +99,7 @@ DEFINE_bool(
     "With that said, VIZ and standard occlusion queries can both cause a "
     "noticeable penalty with ROV and FSI, especially when combined.",
     "GPU");
+UPDATE_from_bool(occlusion_query_viz, 2026, 12, 14, 5, false);
 
 DEFINE_bool(
     readback_resolve, true,
@@ -164,9 +165,6 @@ void SaveGPUSetting(GPUSetting setting, uint64_t value) {
     case GPUSetting::MemexportAwaitVertexExports:
       OVERRIDE_bool(memexport_await_vertex_exports, static_cast<bool>(value));
       break;
-    case GPUSetting::OcclusionQueryVIZ:
-      OVERRIDE_bool(occlusion_query_viz, static_cast<bool>(value));
-      break;
   }
 }
 
@@ -180,8 +178,6 @@ bool GetGPUSetting(GPUSetting setting) {
       return cvars::memexport_await_pixel_exports;
     case GPUSetting::MemexportAwaitVertexExports:
       return cvars::memexport_await_vertex_exports;
-    case GPUSetting::OcclusionQueryVIZ:
-      return cvars::occlusion_query_viz;
     default:
       return false;
   }
@@ -385,6 +381,29 @@ void CommandProcessor::RestoreGammaRamp(
   gamma_ramp_rw_component_ = new_gamma_ramp_rw_component;
   OnGammaRamp256EntryTableValueWritten();
   OnGammaRampPWLValueWritten();
+}
+
+void CommandProcessor::AutofillGammaRamp256EntryTable(
+    uint32_t write_enable_mask) {
+  // The same linear ramp as Initialize's.
+  write_enable_mask &= 0b111;
+  if (!write_enable_mask) {
+    return;
+  }
+  for (uint32_t i = 0; i < 256; ++i) {
+    const uint32_t value = i * 0x3FF / 0xFF;
+    reg::DC_LUT_30_COLOR& gamma_ramp_entry = gamma_ramp_256_entry_table_[i];
+    if (write_enable_mask & 0b001) {
+      gamma_ramp_entry.color_10_blue = value;
+    }
+    if (write_enable_mask & 0b010) {
+      gamma_ramp_entry.color_10_green = value;
+    }
+    if (write_enable_mask & 0b100) {
+      gamma_ramp_entry.color_10_red = value;
+    }
+  }
+  OnGammaRamp256EntryTableValueWritten();
 }
 
 void CommandProcessor::CallInThread(std::function<void()> fn) {
@@ -883,6 +902,10 @@ void CommandProcessor::HandleSpecialRegisterWrite(uint32_t index,
         regs.values[index] |= UINT32_C(0x80000000);
       } break;
 
+      case XE_GPU_REG_CP_PERFMON_CNTL: {
+        graphics_system_->WritePerfmonControl(value);
+      } break;
+
       case XE_GPU_REG_DC_LUT_RW_INDEX: {
         // Reset the sequential read / write component index (see the M56
         // DC_LUT_SEQ_COLOR documentation).
@@ -1021,6 +1044,7 @@ void CommandProcessor::WriteRegister(uint32_t index, uint32_t value) {
 
     unsigned expr = (index - XE_GPU_REG_SCRATCH_REG0 < 8) |
                     (index == XE_GPU_REG_COHER_STATUS_HOST) |
+                    (index == XE_GPU_REG_CP_PERFMON_CNTL) |
                     ((index - XE_GPU_REG_DC_LUT_RW_INDEX) <=
                      (XE_GPU_REG_DC_LUT_30_COLOR - XE_GPU_REG_DC_LUT_RW_INDEX));
     // chrispy: reordered for msvc branch probability (assumes if is taken and
@@ -1255,11 +1279,47 @@ void CommandProcessor::EndVIZQuery(uint32_t id) {
     // No survey draw ever reached the backend, a real not-visible.
     query.resolved = true;
     query.visible = false;
+    WriteVIZQueryStatus(id, false);
   } else if (query.fallback || !query.pending_segments) {
     // Fallbacks are visible, no matter what pending segments say.
     query.resolved = true;
     query.visible = query.fallback || query.accumulated_visible;
+    WriteVIZQueryStatus(id, query.visible);
   }
+}
+
+// IDs 0 to 31 in PA_SC_VIZ_QUERY_STATUS_0, 32 to 63 in _1. The other bits keep
+// their values, even from an earlier title.
+void CommandProcessor::WriteVIZQueryStatus(uint32_t id, bool visible) {
+  uint32_t& status =
+      register_file_->values[id < 32 ? XE_GPU_REG_PA_SC_VIZ_QUERY_STATUS_0
+                                     : XE_GPU_REG_PA_SC_VIZ_QUERY_STATUS_1];
+  const uint32_t bit = UINT32_C(1) << (id & 31);
+  status = visible ? (status | bit) : (status & ~bit);
+}
+
+// A copy of a status word waits for every ended query of the word to resolve.
+uint32_t CommandProcessor::ReadVIZQueryStatus(uint32_t index) {
+  const uint32_t first_id =
+      index == XE_GPU_REG_PA_SC_VIZ_QUERY_STATUS_0 ? 0 : 32;
+  bool pumped = false;
+  for (uint32_t id = first_id; id < first_id + 32; ++id) {
+    VIZQuery& query = viz_queries_[id];
+    if (query.resolved || query.active) {
+      continue;
+    }
+    if (!pumped) {
+      PumpQueryResolves();
+      pumped = true;
+    }
+    if (!query.resolved && query.pending_segments) {
+      // The segment may still be in the submission being recorded, which
+      // has to end before its resolve can be waited for.
+      EndSubmissionForHeldSignals(query.last_segment_end_submission);
+      AwaitVIZQueryResolve(query.last_segment_end_submission);
+    }
+  }
+  return register_file_->values[index];
 }
 
 void CommandProcessor::OnVIZSurveyDraw(bool measured) {
@@ -1301,6 +1361,7 @@ void CommandProcessor::OnVIZQueryResolved(uint32_t id, uint64_t generation,
   if (!query.resolved && !query.active && !query.pending_segments) {
     query.resolved = true;
     query.visible = query.fallback || query.accumulated_visible;
+    WriteVIZQueryStatus(id, query.visible);
   }
 }
 

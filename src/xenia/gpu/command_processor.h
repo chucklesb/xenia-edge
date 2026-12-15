@@ -43,7 +43,6 @@ enum class GPUSetting {
   MemexportEnable,
   MemexportAwaitPixelExports,
   MemexportAwaitVertexExports,
-  OcclusionQueryVIZ,
 };
 
 // Occlusion queries - ZPD report mode.
@@ -243,6 +242,9 @@ class CommandProcessor {
       const reg::DC_LUT_30_COLOR* new_gamma_ramp_256_entry_table,
       const reg::DC_LUT_PWL_DATA* new_gamma_ramp_pwl_rgb,
       uint32_t new_gamma_ramp_rw_component);
+  // DC_LUT_AUTOFILL: fills the 256-entry table's channels that the
+  // DC_LUT_WRITE_EN_MASK value enables with the linear ramp.
+  void AutofillGammaRamp256EntryTable(uint32_t write_enable_mask);
   virtual void RestoreEdramSnapshot(const void* snapshot) = 0;
 
   void InitializeRingBuffer(uint32_t ptr, uint32_t size_log2);
@@ -619,6 +621,10 @@ class CommandProcessor {
   void OnVIZSurveyDraw(bool measured);
   // Backend reports a resolved segment here.
   void OnVIZQueryResolved(uint32_t id, uint64_t generation, bool visible);
+  // PA_SC_VIZ_QUERY_STATUS_0/1: a query's end sets or clears its bit.
+  void WriteVIZQueryStatus(uint32_t id, bool visible);
+  // The status word as the CP copies it, once its ended queries resolve.
+  uint32_t ReadVIZQueryStatus(uint32_t index);
   // Whether a draw with a VIZ token runs. If it does, viz_draw_predicate_
   // is set when the backend has to predicate it. Memexport and copy draws
   // pass through untouched, since a cull or a predicate would lose their side
