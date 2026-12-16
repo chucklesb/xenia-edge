@@ -409,6 +409,8 @@ void SpirvShaderTranslator::Reset() {
   var_main_zpd_coverage_ = spv::NoResult;
   std::ranges::fill(output_fragment_data_, spv::NoResult);
   std::ranges::fill(output_fragment_alpha_7e3_, spv::NoResult);
+  std::ranges::fill(input_fragment_data_7e3_, spv::NoResult);
+  uniform_blend_control_ = spv::NoResult;
   output_or_var_fragment_depth_ = spv::NoResult;
   output_fragment_depth_ = spv::NoResult;
   main_fbo_depth_unbiased_ = spv::NoResult;
@@ -3724,6 +3726,8 @@ void SpirvShaderTranslator::StartFragmentShaderBeforeMain() {
     if (!edram_fragment_shader_interlock_) {
       std::ranges::fill(output_fragment_data_, spv::NoResult);
       std::ranges::fill(output_fragment_alpha_7e3_, spv::NoResult);
+      std::ranges::fill(input_fragment_data_7e3_, spv::NoResult);
+      uniform_blend_control_ = spv::NoResult;
       output_fragment_data_rt0_blend_source_ = spv::NoResult;
       static const char* const kFragmentDataOutputNames[] = {
           "xe_out_fragment_data_0",
@@ -3736,6 +3740,12 @@ void SpirvShaderTranslator::StartFragmentShaderBeforeMain() {
           "xe_out_fragment_alpha_7e3_1",
           "xe_out_fragment_alpha_7e3_2",
           "xe_out_fragment_alpha_7e3_3",
+      };
+      static const char* const kFragmentData7e3InputNames[] = {
+          "xe_in_fragment_data_7e3_0",
+          "xe_in_fragment_data_7e3_1",
+          "xe_in_fragment_data_7e3_2",
+          "xe_in_fragment_data_7e3_3",
       };
       // Only create outputs for color targets that are both written by the
       // shader and actually bound in the render pass.
@@ -3759,8 +3769,45 @@ void SpirvShaderTranslator::StartFragmentShaderBeforeMain() {
         builder_->addDecoration(output_fragment_data_rt,
                                 spv::DecorationInvariant);
         main_interface_.push_back(output_fragment_data_rt);
-        if (shader_modification.pixel.alpha_7e3_companions() &
-            (UINT32_C(1) << color_target_index)) {
+        if (!(shader_modification.pixel.alpha_7e3_companions() &
+              (UINT32_C(1) << color_target_index))) {
+          continue;
+        }
+        if (features_.alpha_7e3_framebuffer_fetch) {
+          spv::Id input_data_7e3 = builder_->createVariable(
+              spv::NoPrecision, spv::StorageClassUniformConstant,
+              builder_->makeImageType(type_float_, spv::DimSubpassData, false,
+                                      false, false, 2, spv::ImageFormatUnknown),
+              kFragmentData7e3InputNames[color_target_index]);
+          builder_->addDecoration(input_data_7e3,
+                                  spv::DecorationInputAttachmentIndex,
+                                  int(color_target_index));
+          input_fragment_data_7e3_[color_target_index] = input_data_7e3;
+          if (features_.spirv_version >= spv::Spv_1_4) {
+            main_interface_.push_back(input_data_7e3);
+          }
+          if (uniform_blend_control_ == spv::NoResult) {
+            id_vector_temp_.clear();
+            id_vector_temp_.push_back(type_uint4_);
+            spv::Id type_blend_control =
+                builder_->makeStructType(id_vector_temp_, "XeBlendControl");
+            builder_->addMemberName(type_blend_control, 0, "blend_control");
+            builder_->addMemberDecoration(type_blend_control, 0,
+                                          spv::DecorationOffset, 0);
+            builder_->addDecoration(type_blend_control, spv::DecorationBlock);
+            uniform_blend_control_ = builder_->createVariable(
+                spv::NoPrecision, spv::StorageClassUniform, type_blend_control,
+                "xe_uniform_blend_control");
+            builder_->addDecoration(uniform_blend_control_,
+                                    spv::DecorationDescriptorSet,
+                                    int(kDescriptorSetBlendControl));
+            builder_->addDecoration(uniform_blend_control_,
+                                    spv::DecorationBinding, 0);
+            if (features_.spirv_version >= spv::Spv_1_4) {
+              main_interface_.push_back(uniform_blend_control_);
+            }
+          }
+        } else {
           spv::Id output_alpha_7e3 = builder_->createVariable(
               spv::NoPrecision, spv::StorageClassOutput, type_float4_,
               kFragmentAlpha7e3OutputNames[color_target_index]);
@@ -5601,63 +5648,63 @@ spv::Id SpirvShaderTranslator::LinearToPWLGamma(
   assert_true(is_vector || builder_->isFloatType(value_type));
   int num_components = builder_->getNumTypeComponents(value_type);
   assert_true(num_components < 4);
-  spv::Id bool_type = is_vector ? builder_->makeVectorType(
-                                      builder_->makeBoolType(), num_components)
-                                : builder_->makeBoolType();
-
-  spv::Id const_vector_0 = builder_->smearFloatConstant(0.0f, value_type);
+  spv::Id uint_type =
+      is_vector
+          ? builder_->makeVectorType(builder_->makeUintType(32), num_components)
+          : builder_->makeUintType(32);
 
   if (!pre_saturated) {
     // Saturate, flushing NaN to 0.
     linear = builder_->createTriBuiltinCall(
         value_type, ext_inst_glsl_std_450_, GLSLstd450NClamp, linear,
-        const_vector_0, builder_->smearFloatConstant(1.0f, value_type));
+        builder_->smearFloatConstant(0.0f, value_type),
+        builder_->smearFloatConstant(1.0f, value_type));
   }
 
-  spv::Id is_piece_at_least_3 = builder_->createBinOp(
-      spv::OpFOrdGreaterThanEqual, bool_type, linear,
-      builder_->smearFloatConstant(512.0f / 1023.0f, value_type));
-  spv::Id scale_3_or_2 = builder_->createTriOp(
-      spv::OpSelect, value_type, is_piece_at_least_3,
-      builder_->smearFloatConstant(1023.0f / 8.0f, value_type),
-      builder_->smearFloatConstant(1023.0f / 4.0f, value_type));
-  spv::Id offset_3_or_2 = builder_->createTriOp(
-      spv::OpSelect, value_type, is_piece_at_least_3,
-      builder_->smearFloatConstant(128.0f / 255.0f, value_type),
-      builder_->smearFloatConstant(64.0f / 255.0f, value_type));
-
-  spv::Id is_piece_at_least_1 = builder_->createBinOp(
-      spv::OpFOrdGreaterThanEqual, bool_type, linear,
-      builder_->smearFloatConstant(64.0f / 1023.0f, value_type));
-  spv::Id scale_1_or_0 = builder_->createTriOp(
-      spv::OpSelect, value_type, is_piece_at_least_1,
-      builder_->smearFloatConstant(1023.0f / 2.0f, value_type),
-      builder_->smearFloatConstant(1023.0f, value_type));
-  spv::Id offset_1_or_0 = builder_->createTriOp(
-      spv::OpSelect, value_type, is_piece_at_least_1,
-      builder_->smearFloatConstant(32.0f / 255.0f, value_type), const_vector_0);
-
-  spv::Id is_piece_at_least_2 = builder_->createBinOp(
-      spv::OpFOrdGreaterThanEqual, bool_type, linear,
-      builder_->smearFloatConstant(128.0f / 1023.0f, value_type));
-  spv::Id scale =
-      builder_->createTriOp(spv::OpSelect, value_type, is_piece_at_least_2,
-                            scale_3_or_2, scale_1_or_0);
-  spv::Id offset =
-      builder_->createTriOp(spv::OpSelect, value_type, is_piece_at_least_2,
-                            offset_3_or_2, offset_1_or_0);
-
-  // gamma = trunc(linear * scale) * (1.0f / 255.0f) + offset
-  return builder_->createNoContractionBinOp(
-      spv::OpFAdd, value_type,
+  spv::Op value_times_scalar_opcode =
+      is_vector ? spv::OpVectorTimesScalar : spv::OpFMul;
+  // gamma = encode(uint(linear * 1023.0f + 0.5f)) * (1.0f / 255.0f)
+  spv::Id linear10 = builder_->createUnaryOp(
+      spv::OpConvertFToU, uint_type,
       builder_->createNoContractionBinOp(
-          is_vector ? spv::OpVectorTimesScalar : spv::OpFMul, value_type,
-          builder_->createUnaryBuiltinCall(
-              value_type, ext_inst_glsl_std_450_, GLSLstd450Trunc,
-              builder_->createNoContractionBinOp(spv::OpFMul, value_type,
-                                                 linear, scale)),
-          builder_->makeFloatConstant(1.0f / 255.0f)),
-      offset);
+          spv::OpFAdd, value_type,
+          builder_->createNoContractionBinOp(
+              value_times_scalar_opcode, value_type, linear,
+              builder_->makeFloatConstant(1023.0f)),
+          builder_->smearFloatConstant(0.5f, value_type)));
+  return builder_->createNoContractionBinOp(
+      value_times_scalar_opcode, value_type,
+      builder_->createUnaryOp(spv::OpConvertUToF, value_type,
+                              Linear10ToPWLGamma8(*builder_, linear10)),
+      builder_->makeFloatConstant(1.0f / 255.0f));
+}
+
+spv::Id SpirvShaderTranslator::Linear10ToPWLGamma8(SpirvBuilder& builder,
+                                                   spv::Id linear) {
+  spv::Id type = builder.getTypeId(linear);
+  int num_components = builder.getNumTypeComponents(type);
+  spv::Id bool_type =
+      num_components > 1
+          ? builder.makeVectorType(builder.makeBoolType(), num_components)
+          : builder.makeBoolType();
+  // The slope halves at 64, 128 and 512, dropping the fraction.
+  auto segment = [&](uint32_t shift, uint32_t offset) {
+    return builder.createBinOp(
+        spv::OpIAdd, type,
+        builder.createBinOp(spv::OpShiftRightLogical, type, linear,
+                            builder.smearUintConstant(shift, type)),
+        builder.smearUintConstant(offset, type));
+  };
+  auto below = [&](uint32_t threshold) {
+    return builder.createBinOp(spv::OpULessThan, bool_type, linear,
+                               builder.smearUintConstant(threshold, type));
+  };
+  spv::Id gamma = segment(3, 128);
+  gamma = builder.createTriOp(spv::OpSelect, type, below(512), segment(2, 64),
+                              gamma);
+  gamma = builder.createTriOp(spv::OpSelect, type, below(128), segment(1, 32),
+                              gamma);
+  return builder.createTriOp(spv::OpSelect, type, below(64), linear, gamma);
 }
 
 }  // namespace gpu

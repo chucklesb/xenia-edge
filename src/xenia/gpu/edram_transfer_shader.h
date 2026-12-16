@@ -24,8 +24,8 @@ namespace gpu {
 // Emits the fragment shader that moves ownership of an EDRAM range from one
 // host render target to another, reading the previous owner as a texture and
 // writing the new one as an attachment. Backend-independent: the result is
-// SPIR-V, which Vulkan consumes directly and Metal takes through spirv_to_dxil
-// and Apple's Metal Shader Converter.
+// SPIR-V, which Vulkan consumes directly, D3D12 takes through spirv_to_dxil,
+// and Metal compiles to AIR with spirv2air.
 //
 // The vertex half is a passthrough over rectangle positions, which the backends
 // supply themselves - it carries no part of the transfer's addressing.
@@ -174,9 +174,6 @@ union EdramTransferShaderKey {
     // as it doesn't matter in this case.
     xenos::MsaaSamples host_depth_source_msaa_samples : xenos::kMsaaSamplesBits;
     uint32_t source_resource_format : xenos::kRenderTargetFormatBits;
-    // Decode (not bit-reinterpret) a 7e3 -> plain 8_8_8_8 reuse. See
-    // IsTransferValueConverted7e3And8888.
-    uint32_t value_convert : 1;
     // Scale classes of the two sides. The shader bakes each side's tile
     // size and conversion between the scale spaces.
     uint32_t dest_scale_native : 1;

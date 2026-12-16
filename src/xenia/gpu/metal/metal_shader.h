@@ -7,8 +7,8 @@
  ******************************************************************************
  */
 
-#ifndef XENIA_GPU_METAL_DXIL_SHADER_H_
-#define XENIA_GPU_METAL_DXIL_SHADER_H_
+#ifndef XENIA_GPU_METAL_METAL_SHADER_H_
+#define XENIA_GPU_METAL_METAL_SHADER_H_
 
 #include <cstdint>
 #include <string>
@@ -20,27 +20,23 @@ namespace xe {
 namespace gpu {
 namespace metal {
 
-class MetalShaderConverter;
-
-// Metal shader translated via SPIR-V -> DXIL (Mesa) -> AIR (Metal Shader
-// Converter). Resources follow the MSC top-level argument buffer ABI that
-// MetalShaderConverter's root signature describes.
-class DxilShader : public SpirvShader {
+// Metal shader compiled from SPIR-V straight to AIR by spirv2air. Its default
+// graphics bindings are the argument buffer layout MetalDrawBinder fills.
+class MetalShader : public SpirvShader {
  public:
-  DxilShader(xenos::ShaderType shader_type, uint64_t ucode_data_hash,
-             const uint32_t* ucode_dwords, size_t ucode_dword_count,
-             std::endian ucode_source_endian = std::endian::big);
+  MetalShader(xenos::ShaderType shader_type, uint64_t ucode_data_hash,
+              const uint32_t* ucode_dwords, size_t ucode_dword_count,
+              std::endian ucode_source_endian = std::endian::big);
 
-  class DxilTranslation : public SpirvTranslation {
+  class MetalTranslation : public SpirvTranslation {
    public:
-    DxilTranslation(DxilShader& shader, uint64_t modification)
+    MetalTranslation(MetalShader& shader, uint64_t modification)
         : SpirvTranslation(shader, modification) {}
-    ~DxilTranslation();
+    ~MetalTranslation();
 
-    // Converts the SPIR-V binary (already in translated_binary()) to DXIL and
-    // then to a Metal library, and looks up its entry point.
-    bool CompileToAir(MTL::Device* device,
-                      const MetalShaderConverter& converter);
+    // Compiles the SPIR-V binary (already in translated_binary()) to a Metal
+    // library, and looks up its entry point.
+    bool CompileToAir(MTL::Device* device);
 
     MTL::Library* metal_library() const { return metal_library_; }
     MTL::Function* metal_function() const { return metal_function_; }
@@ -60,4 +56,4 @@ class DxilShader : public SpirvShader {
 }  // namespace gpu
 }  // namespace xe
 
-#endif  // XENIA_GPU_METAL_DXIL_SHADER_H_
+#endif  // XENIA_GPU_METAL_METAL_SHADER_H_

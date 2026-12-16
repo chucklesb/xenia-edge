@@ -21,7 +21,6 @@
 #include "third_party/imgui/imgui.h"
 #include "xenia/app/emulator_window.h"
 #include "xenia/base/cvar.h"
-#include "xenia/base/platform.h"
 #include "xenia/base/profiling.h"
 #include "xenia/cpu/backend/backend.h"
 #include "xenia/cpu/processor.h"
@@ -32,9 +31,6 @@
 
 DECLARE_int32(anisotropic_override);
 DECLARE_bool(gpu_allow_invalid_fetch_constants);
-#if XE_PLATFORM_MAC
-DECLARE_bool(metal_3d_to_2d_texture);
-#endif  // XE_PLATFORM_MAC
 DECLARE_bool(half_pixel_offset);
 DECLARE_bool(depth_bias_shader_offset);
 DECLARE_bool(submit_on_primary_buffer_end);
@@ -54,7 +50,6 @@ DECLARE_bool(execute_unclipped_draw_vs_on_cpu);
 DECLARE_bool(execute_unclipped_draw_vs_on_cpu_for_psi_render_backend);
 DECLARE_bool(execute_unclipped_draw_vs_on_cpu_with_scissor);
 DECLARE_bool(mrt_edram_used_range_clamp_to_min);
-DECLARE_bool(value_convert_7e3_8888_reuse);
 DECLARE_bool(depth_float24_convert_in_pixel_shader);
 DECLARE_bool(depth_float24_round);
 DECLARE_bool(depth_transfer_not_equal_test);
@@ -297,9 +292,6 @@ void ImGuiDebugDialog::SyncTextBuffers() {
 void ImGuiDebugDialog::LoadCurrentSettings() {
   anisotropic_override_ = cvars::anisotropic_override;
   gpu_allow_invalid_fetch_constants_ = cvars::gpu_allow_invalid_fetch_constants;
-#if XE_PLATFORM_MAC
-  metal_3d_to_2d_texture_ = cvars::metal_3d_to_2d_texture;
-#endif  // XE_PLATFORM_MAC
   half_pixel_offset_ = cvars::half_pixel_offset;
   depth_bias_shader_offset_ = cvars::depth_bias_shader_offset;
   submit_on_primary_buffer_end_ = cvars::submit_on_primary_buffer_end;
@@ -330,7 +322,6 @@ void ImGuiDebugDialog::LoadCurrentSettings() {
   execute_unclipped_draw_vs_on_cpu_with_scissor_ =
       cvars::execute_unclipped_draw_vs_on_cpu_with_scissor;
   mrt_edram_used_range_clamp_to_min_ = cvars::mrt_edram_used_range_clamp_to_min;
-  value_convert_7e3_8888_reuse_ = cvars::value_convert_7e3_8888_reuse;
 
   depth_float24_convert_in_pixel_shader_ =
       cvars::depth_float24_convert_in_pixel_shader;
@@ -611,9 +602,6 @@ void ImGuiDebugDialog::OnDraw(ImGuiIO& io) {
   bool show_common = AnyMatchesFilter({
       "anisotropic_override",
       "gpu_allow_invalid_fetch_constants",
-#if XE_PLATFORM_MAC
-      "metal_3d_to_2d_texture",
-#endif  // XE_PLATFORM_MAC
       "half_pixel_offset",
       "submit_on_primary_buffer_end",
       "occlusion_query_fake_lower_threshold",
@@ -637,7 +625,6 @@ void ImGuiDebugDialog::OnDraw(ImGuiIO& io) {
       "execute_unclipped_draw_vs_on_cpu_for_psi_render_backend",
       "execute_unclipped_draw_vs_on_cpu_with_scissor",
       "mrt_edram_used_range_clamp_to_min",
-      "value_convert_7e3_8888_reuse",
   });
   bool show_memory = AnyMatchesFilter(
       {"clear_memory_page_state", "scribble_heap", "scribble_heap_value"});
@@ -733,20 +720,6 @@ void ImGuiDebugDialog::OnDraw(ImGuiIO& io) {
                                gpu_allow_invalid_fetch_constants_);
             }
           }
-
-#if XE_PLATFORM_MAC
-          if (MatchesFilter("metal_3d_to_2d_texture")) {
-            ImGui::TableNextRow();
-            ImGui::TableSetColumnIndex(0);
-            DrawLabelCell("metal_3d_to_2d_texture");
-            ImGui::TableSetColumnIndex(1);
-            if (RightAlignedCheckbox("##metal_3d_to_2d_texture",
-                                     &metal_3d_to_2d_texture_)) {
-              ApplyBoolSetting("metal_3d_to_2d_texture",
-                               metal_3d_to_2d_texture_, true);
-            }
-          }
-#endif  // XE_PLATFORM_MAC
 
           if (MatchesFilter("half_pixel_offset")) {
             ImGui::TableNextRow();
@@ -1001,18 +974,6 @@ void ImGuiDebugDialog::OnDraw(ImGuiIO& io) {
                                      &mrt_edram_used_range_clamp_to_min_)) {
               ApplyBoolSetting("mrt_edram_used_range_clamp_to_min",
                                mrt_edram_used_range_clamp_to_min_);
-            }
-          }
-
-          if (MatchesFilter("value_convert_7e3_8888_reuse")) {
-            ImGui::TableNextRow();
-            ImGui::TableSetColumnIndex(0);
-            DrawLabelCell("value_convert_7e3_8888_reuse");
-            ImGui::TableSetColumnIndex(1);
-            if (RightAlignedCheckbox("##value_convert_7e3_8888_reuse",
-                                     &value_convert_7e3_8888_reuse_)) {
-              ApplyBoolSetting("value_convert_7e3_8888_reuse",
-                               value_convert_7e3_8888_reuse_);
             }
           }
 

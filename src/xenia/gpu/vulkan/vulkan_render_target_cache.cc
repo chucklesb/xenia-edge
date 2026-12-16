@@ -1754,12 +1754,14 @@ bool VulkanRenderTargetCache::Resolve(
 
 bool VulkanRenderTargetCache::Update(
     bool is_rasterization_done, reg::RB_DEPTHCONTROL normalized_depth_control,
-    uint32_t normalized_color_mask, const Shader& vertex_shader,
+    uint32_t normalized_color_mask,
+    uint32_t color_targets_written_on_every_path, const Shader& vertex_shader,
     int32_t window_offset_tiles) {
   SCOPE_profile_cpu_f("gpu");
   if (!RenderTargetCache::Update(
           is_rasterization_done, normalized_depth_control,
-          normalized_color_mask, vertex_shader, window_offset_tiles)) {
+          normalized_color_mask, color_targets_written_on_every_path,
+          vertex_shader, window_offset_tiles)) {
     return false;
   }
 
@@ -4294,8 +4296,6 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
               source_rt_key.msaa_samples;
           new_transfer_shader_key.source_resource_format =
               source_rt_key.resource_format;
-          new_transfer_shader_key.value_convert =
-              IsTransferValueConverted7e3And8888(source_rt_key, dest_rt_key);
           new_transfer_shader_key.source_scale_native =
               source_rt_key.scale_native;
           assert_true(!host_depth_source_vulkan_rt ||
