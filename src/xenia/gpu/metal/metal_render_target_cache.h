@@ -97,9 +97,6 @@ class MetalRenderTargetCache final : public gpu::RenderTargetCache {
   bool Initialize();
   void Shutdown(bool from_destructor = false);
 
-  // RenderTargetCache implementation
-  Path GetPath() const override;
-
   // Fixed-point render targets (k_16_16 / k_16_16_16_16) are backed by *_SNORM
   // formats in the host render targets path, which are -1...1 rather than the
   // Xbox 360's -32...32 range. When this is true, resolve/copy must compensate
@@ -168,8 +165,7 @@ class MetalRenderTargetCache final : public gpu::RenderTargetCache {
       uint32_t pitch, xenos::MsaaSamples samples, uint32_t base,
       xenos::ColorRenderTargetFormat format) const;
 
-  // Restore EDRAM contents from snapshot (for trace playback), matching
-  // D3D12RenderTargetCache::RestoreEdramSnapshot.
+  // Restore EDRAM contents from snapshot (for trace playback).
   void RestoreEdramSnapshot(const void* snapshot);
 
   MTL::Buffer* GetEdramBuffer() const { return edram_buffer_; }
@@ -302,7 +298,7 @@ class MetalRenderTargetCache final : public gpu::RenderTargetCache {
   // Host depth store compute shaders (1x/2x/4x MSAA).
   MTL::ComputePipelineState* host_depth_store_pipelines_[3] = {};
 
-  // Transfer shaders (host RT ownership transfers) - modeled after D3D12.
+  // Transfer shaders (host RT ownership transfers).
 
   using TransferColorAttachmentFormats =
       std::array<MTL::PixelFormat, xenos::kMaxColorRenderTargets>;
@@ -516,8 +512,7 @@ class MetalRenderTargetCache final : public gpu::RenderTargetCache {
   bool InitializeEdramComputeShaders();
   void ShutdownEdramComputeShaders();
 
-  // Transfer pipeline setup (host RT ownership transfers) - Metal analogue of
-  // D3D12RenderTargetCache::GetOrCreateTransferPipelines.
+  // Transfer pipeline setup (host RT ownership transfers).
   // A null color_attachment_formats builds for a pass whose only color
   // attachment is the destination, at color_attachment_index; an invalid
   // depth/stencil format on a depth destination means the destination's own.
@@ -575,7 +570,7 @@ class MetalRenderTargetCache final : public gpu::RenderTargetCache {
 
   // Ownership transfer support - copies data between render targets when
   // EDRAM regions are aliased between different RT configurations.
-  // This mirrors D3D12/Vulkan's PerformTransfersAndResolveClears.
+  // This mirrors Vulkan's PerformTransfersAndResolveClears.
   // With active_render_encoder the transfers are encoded as draws into that
   // encoder's pass rather than into standalone passes of their own, which rules
   // out resolve clears, host depth stores and the blit fast path.

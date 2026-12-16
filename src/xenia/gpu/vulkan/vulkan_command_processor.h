@@ -391,9 +391,8 @@ class VulkanCommandProcessor final : public CommandProcessor {
   uint32_t resolve_fault_readback_size_ = 0;
   void PrepareReadbackStagingEviction();
   void InvalidateReadbackStaging(const ReadbackStagingBuffer& buffer);
-  // The staging pool, shared with the D3D12 backend. Included here rather than
-  // with the other fragments because the declarations below name its
-  // ReadbackStagingSlot.
+  // The staging pool. Included here rather than with the other fragments
+  // because the declarations below name its ReadbackStagingSlot.
 #include "../command_processor_readback_staging.inc"
   void OrderReadbackStagingWrite(VkBuffer staging_buffer);
   void SnapshotMemexportForReadback();
@@ -601,16 +600,12 @@ class VulkanCommandProcessor final : public CommandProcessor {
   //
   // vkCmdBeginQuery is only valid inside a render pass, so segments split at
   // pass end and resume at the next pass begin. If a report or survey starts
-  // outside a pass, the segment waits for the next. FSI queries clear a
-  // dedicated counter with vkCmdFillBuffer, so they may need to open before a
-  // pass begins or split an active pass around the clear.
+  // outside a pass, the segment waits for the next.
   void EnsureQueryResources() override;
   void ShutdownQueryResources() override {
     query_resolves_in_flight_.clear();
     active_query_index_ = UINT32_MAX;
     active_query_generation_ = 0;
-    active_query_is_fsi_ = false;
-    zpd_fsi_path_ = false;
     zpd_counter_index_force_update_ = true;
     if (host_query_pool_) {
       host_query_pool_->Shutdown();
@@ -651,7 +646,8 @@ class VulkanCommandProcessor final : public CommandProcessor {
                           uint32_t draw_resolution_scale_x,
                           uint32_t draw_resolution_scale_y,
                           bool depth_bias_in_pixel_shader,
-                          bool window_offset_in_edram);
+                          bool window_offset_in_edram,
+                          uint32_t alpha_7e3_companion_blends);
   void UpdateSystemConstantValues(
       bool primitive_polygonal,
       const PrimitiveProcessor::ProcessingResult& primitive_processing_result,
@@ -659,7 +655,7 @@ class VulkanCommandProcessor final : public CommandProcessor {
       uint32_t used_texture_mask, reg::RB_DEPTHCONTROL normalized_depth_control,
       uint32_t normalized_color_mask,
       const draw_util::HostDepthPolygonOffset* host_depth_polygon_offset,
-      int32_t window_offset_tiles);
+      int32_t window_offset_tiles, uint32_t alpha_7e3_companion_blends);
   bool UpdateBindings(const VulkanShader* vertex_shader,
                       const VulkanShader* pixel_shader,
                       bool interpreter_placeholder,
@@ -716,15 +712,12 @@ class VulkanCommandProcessor final : public CommandProcessor {
     uint32_t query_index = UINT32_MAX;
     uint32_t query_generation = 0;
     uint32_t scale_area = 1;
-    bool fsi = false;
     bool hybrid = false;
     ReportHandle report_handle = kInvalidReportHandle;
     VIZQueryHandle viz;
   };
   uint32_t active_query_index_ = UINT32_MAX;
   uint32_t active_query_generation_ = 0;
-  bool active_query_is_fsi_ = false;
-  bool zpd_fsi_path_ = false;
   bool zpd_hybrid_supported_ = false;
   bool zpd_counter_index_force_update_ = true;
   std::deque<PendingQueryResolve> query_resolves_in_flight_;
@@ -870,7 +863,6 @@ class VulkanCommandProcessor final : public CommandProcessor {
   struct PendingVIZCopy {
     uint32_t id;
     uint32_t query_index;
-    bool fsi;
   };
   std::vector<PendingVIZCopy> viz_pending_copies_;
 
@@ -886,7 +878,7 @@ class VulkanCommandProcessor final : public CommandProcessor {
   // stays coherent with the CPU. VK_NULL_HANDLE when the host buffer is
   // unavailable - routing is then disabled and every draw uses the device set.
   VkDescriptorSet shared_memory_host_and_edram_descriptor_set_ = VK_NULL_HANDLE;
-  // Two-buffer memexport page tracking (data + methods), shared with the D3D12
+  // Two-buffer memexport page tracking (data + methods), shared with the Metal
   // backend as a class-body fragment so each backend gets its own non-virtual,
   // inlinable copy. Requires <array> and SharedMemory, both included above.
 #include "../command_processor_memexport.inc"
@@ -1137,7 +1129,7 @@ class VulkanCommandProcessor final : public CommandProcessor {
   std::vector<draw_util::MemExportRange> memexport_ranges_;
 
   // Backend-agnostic resolve-to-guest-RAM copy decisions and read-watch
-  // consumption tracking, shared with the D3D12 backend.
+  // consumption tracking.
 #include "../command_processor_resolve_readwatch.inc"
   // Per-backend trampoline from the memory read callback into the shared
   // MarkResolvePagesRead, PrepareResolvePagesForWrite or DiscardResolvePages.

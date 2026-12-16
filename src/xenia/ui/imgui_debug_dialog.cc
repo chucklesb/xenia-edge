@@ -40,6 +40,7 @@ DECLARE_bool(occlusion_query_viz);
 DECLARE_string(occlusion_query);
 DECLARE_bool(present_letterbox);
 DECLARE_bool(draw_resolution_scaled_texture_offsets);
+DECLARE_bool(draw_resolution_native_distortion_lod);
 DECLARE_bool(draw_resolution_scale_learn_downsamples);
 DECLARE_bool(readback_resolve);
 DECLARE_bool(readback_resolve_half_pixel_offset);
@@ -47,7 +48,6 @@ DECLARE_bool(resolve_resolution_scale_fill_half_pixel_offset);
 DECLARE_bool(use_fuzzy_alpha_epsilon);
 DECLARE_bool(precise_interpolation);
 DECLARE_bool(execute_unclipped_draw_vs_on_cpu);
-DECLARE_bool(execute_unclipped_draw_vs_on_cpu_for_psi_render_backend);
 DECLARE_bool(execute_unclipped_draw_vs_on_cpu_with_scissor);
 DECLARE_bool(mrt_edram_used_range_clamp_to_min);
 DECLARE_bool(depth_float24_convert_in_pixel_shader);
@@ -194,7 +194,6 @@ void DrawLabelCell(const char* label, const char* suffix = nullptr) {
 
 struct BackendState {
   std::string label = "Unknown";
-  bool d3d12 = false;
   bool metal = false;
   bool vulkan = false;
 };
@@ -208,9 +207,7 @@ BackendState GetBackendState(app::EmulatorWindow* emulator_window) {
       auto graphics_system = emulator->graphics_system();
       if (graphics_system != nullptr) {
         state.label = graphics_system->name();
-        if (state.label == "D3D12") {
-          state.d3d12 = true;
-        } else if (state.label == "Vulkan") {
+        if (state.label == "Vulkan") {
           state.vulkan = true;
         } else if (state.label == "Metal") {
           state.metal = true;
@@ -306,6 +303,8 @@ void ImGuiDebugDialog::LoadCurrentSettings() {
   readback_resolve_ = cvars::readback_resolve;
   draw_resolution_scaled_texture_offsets_ =
       cvars::draw_resolution_scaled_texture_offsets;
+  draw_resolution_native_distortion_lod_ =
+      cvars::draw_resolution_native_distortion_lod;
   draw_resolution_scale_learn_downsamples_ =
       cvars::draw_resolution_scale_learn_downsamples;
   readback_resolve_half_pixel_offset_ =
@@ -317,8 +316,6 @@ void ImGuiDebugDialog::LoadCurrentSettings() {
   precise_interpolation_ = cvars::precise_interpolation;
 
   execute_unclipped_draw_vs_on_cpu_ = cvars::execute_unclipped_draw_vs_on_cpu;
-  execute_unclipped_draw_vs_on_cpu_for_psi_render_backend_ =
-      cvars::execute_unclipped_draw_vs_on_cpu_for_psi_render_backend;
   execute_unclipped_draw_vs_on_cpu_with_scissor_ =
       cvars::execute_unclipped_draw_vs_on_cpu_with_scissor;
   mrt_edram_used_range_clamp_to_min_ = cvars::mrt_edram_used_range_clamp_to_min;
@@ -612,6 +609,7 @@ void ImGuiDebugDialog::OnDraw(ImGuiIO& io) {
   bool show_scaling = AnyMatchesFilter({
       "readback_resolve",
       "draw_resolution_scaled_texture_offsets",
+      "draw_resolution_native_distortion_lod",
       "draw_resolution_scale_learn_downsamples",
       "readback_resolve_half_pixel_offset",
       "resolve_resolution_scale_fill_half_pixel_offset",
@@ -622,7 +620,6 @@ void ImGuiDebugDialog::OnDraw(ImGuiIO& io) {
   });
   bool show_edram = AnyMatchesFilter({
       "execute_unclipped_draw_vs_on_cpu",
-      "execute_unclipped_draw_vs_on_cpu_for_psi_render_backend",
       "execute_unclipped_draw_vs_on_cpu_with_scissor",
       "mrt_edram_used_range_clamp_to_min",
   });
@@ -842,7 +839,19 @@ void ImGuiDebugDialog::OnDraw(ImGuiIO& io) {
                     "##draw_resolution_scaled_texture_offsets",
                     &draw_resolution_scaled_texture_offsets_)) {
               ApplyBoolSetting("draw_resolution_scaled_texture_offsets",
-                               draw_resolution_scaled_texture_offsets_, true);
+                               draw_resolution_scaled_texture_offsets_);
+            }
+          }
+
+          if (MatchesFilter("draw_resolution_native_distortion_lod")) {
+            ImGui::TableNextRow();
+            ImGui::TableSetColumnIndex(0);
+            DrawLabelCell("draw_resolution_native_distortion_lod");
+            ImGui::TableSetColumnIndex(1);
+            if (RightAlignedCheckbox("##draw_resolution_native_distortion_lod",
+                                     &draw_resolution_native_distortion_lod_)) {
+              ApplyBoolSetting("draw_resolution_native_distortion_lod",
+                               draw_resolution_native_distortion_lod_);
             }
           }
 
@@ -933,22 +942,6 @@ void ImGuiDebugDialog::OnDraw(ImGuiIO& io) {
                                      &execute_unclipped_draw_vs_on_cpu_)) {
               ApplyBoolSetting("execute_unclipped_draw_vs_on_cpu",
                                execute_unclipped_draw_vs_on_cpu_);
-            }
-          }
-
-          if (MatchesFilter(
-                  "execute_unclipped_draw_vs_on_cpu_for_psi_render_backend")) {
-            ImGui::TableNextRow();
-            ImGui::TableSetColumnIndex(0);
-            DrawLabelCell(
-                "execute_unclipped_draw_vs_on_cpu_for_psi_render_backend");
-            ImGui::TableSetColumnIndex(1);
-            if (RightAlignedCheckbox(
-                    "##execute_unclipped_draw_vs_on_cpu_for_psi_render_backend",
-                    &execute_unclipped_draw_vs_on_cpu_for_psi_render_backend_)) {
-              ApplyBoolSetting(
-                  "execute_unclipped_draw_vs_on_cpu_for_psi_render_backend",
-                  execute_unclipped_draw_vs_on_cpu_for_psi_render_backend_);
             }
           }
 

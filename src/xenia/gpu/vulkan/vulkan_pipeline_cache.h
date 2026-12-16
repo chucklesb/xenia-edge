@@ -92,9 +92,14 @@ class VulkanPipelineCache : public GuestSpirvShaderCache::Host {
     std::atomic<bool> late_bound{false};
     // Its place in the order created pipelines are stored in, 0 if none.
     std::atomic<uint32_t> creation_sequence{0};
+    // The SpirvShaderTranslator::Alpha7e3CompanionBlend of each color render
+    // target's 2-bit alpha companion, 3 bits per render target.
+    const uint32_t alpha_7e3_companion_blends;
 
-    Pipeline(const PipelineLayoutProvider* pipeline_layout_provider)
-        : pipeline_layout(pipeline_layout_provider) {}
+    Pipeline(const PipelineLayoutProvider* pipeline_layout_provider,
+             uint32_t alpha_7e3_companion_blends)
+        : pipeline_layout(pipeline_layout_provider),
+          alpha_7e3_companion_blends(alpha_7e3_companion_blends) {}
 
     // Copy constructor needed for unordered_map
     Pipeline(const Pipeline& other)
@@ -110,7 +115,8 @@ class VulkanPipelineCache : public GuestSpirvShaderCache::Host {
               other.creation_pending.load(std::memory_order_acquire)),
           late_bound(other.late_bound.load(std::memory_order_acquire)),
           creation_sequence(
-              other.creation_sequence.load(std::memory_order_acquire)) {}
+              other.creation_sequence.load(std::memory_order_acquire)),
+          alpha_7e3_companion_blends(other.alpha_7e3_companion_blends) {}
 
     // Move constructor
     Pipeline(Pipeline&& other) noexcept
@@ -126,7 +132,8 @@ class VulkanPipelineCache : public GuestSpirvShaderCache::Host {
               other.creation_pending.load(std::memory_order_acquire)),
           late_bound(other.late_bound.load(std::memory_order_acquire)),
           creation_sequence(
-              other.creation_sequence.load(std::memory_order_acquire)) {}
+              other.creation_sequence.load(std::memory_order_acquire)),
+          alpha_7e3_companion_blends(other.alpha_7e3_companion_blends) {}
 
     // Deleted copy assignment to prevent accidental copying
     Pipeline& operator=(const Pipeline&) = delete;
@@ -233,8 +240,7 @@ class VulkanPipelineCache : public GuestSpirvShaderCache::Host {
       reg::RB_DEPTHCONTROL normalized_depth_control,
       uint32_t normalized_color_mask,
       VulkanRenderTargetCache::RenderPassKey render_pass_key, bool zpd_total,
-      bool viz_survey, const AsyncPipelinePlan& async_plan,
-      Pipeline** pipeline_out);
+      const AsyncPipelinePlan& async_plan, Pipeline** pipeline_out);
 
   // True while this draw must be fed the ucode interpreter's inputs (full float
   // constants + ucode location). False once hot-swapped to the real VS.
@@ -356,9 +362,8 @@ class VulkanPipelineCache : public GuestSpirvShaderCache::Host {
     // Selects counting the depth-only fragment shader
     // when there's no guest PS.
     uint32_t zpd_total : 1;  // 10
-    // Survey draw for conditional rendering (FSI + occlusion_query_viz).
-    // Selects the depth-only fragment shader. Surveys don't have a guest PS.
-    uint32_t viz_survey : 1;  // 11
+    // Unused, keeps the stored description layout.
+    uint32_t unused_11 : 1;  // 11
     // Converts the depth to float24 in the depth-only fragment shader when
     // there's no guest PS.
     uint32_t depth_float24_convert : 1;  // 12
@@ -446,10 +451,15 @@ class VulkanPipelineCache : public GuestSpirvShaderCache::Host {
       reg::RB_DEPTHCONTROL normalized_depth_control,
       uint32_t normalized_color_mask,
       VulkanRenderTargetCache::RenderPassKey render_pass_key, bool zpd_total,
-      bool viz_survey, PipelineDescription& description_out) const;
+      PipelineDescription& description_out) const;
 
   // Whether the pipeline for the given description is supported by the device.
   bool ArePipelineRequirementsMet(const PipelineDescription& description) const;
+
+  // The SpirvShaderTranslator::Alpha7e3CompanionBlend of each color render
+  // target's 2-bit alpha companion, 3 bits per render target.
+  static uint32_t GetAlpha7e3CompanionBlends(
+      const PipelineDescription& description);
 
   VkShaderModule GetGeometryShader(GeometryShaderKey key);
 
@@ -497,8 +507,7 @@ class VulkanPipelineCache : public GuestSpirvShaderCache::Host {
   void StoreCreatedPipeline(const PipelineCreationArguments& creation_arguments,
                             VkPipeline pipeline, bool creating_placeholder);
 
-  // The pixel shader a placeholder pipeline rasterizes with. The no-op one
-  // draws nothing on the FSI path, where depth goes through the pixel shader.
+  // The pixel shader a placeholder pipeline rasterizes with.
   VkShaderModule GetPlaceholderFragmentShader(
       const PipelineCreationArguments& creation_arguments,
       bool allow_debug_color) const;
@@ -565,22 +574,12 @@ class VulkanPipelineCache : public GuestSpirvShaderCache::Host {
                      GeometryShaderKey::Hasher>
       geometry_shaders_;
 
-  // Empty depth-only pixel shader for writing to depth buffer using fragment
-  // shader interlock when no Xenos pixel shader provided.
-  // One per guest sample count - FSI shaders are specialized for it.
-  VkShaderModule
-      depth_only_fragment_shaders_[size_t(xenos::MsaaSamples::k4X) + 1] = {};
-  // VIZ survey variants of the above, counting only ZPass as a flag.
-  VkShaderModule
-      viz_survey_fragment_shaders_[size_t(xenos::MsaaSamples::k4X) + 1] = {};
-  // Host render target path - keeps FBO draws that write nothing rasterized
-  // for occlusion queries.
+  // Keeps draws that write nothing rasterized for occlusion queries.
   VkShaderModule depth_only_fragment_shader_ = VK_NULL_HANDLE;
 
   // Substitute depth-only pixel shaders that perform float24 conversion of the
   // rasterizer's depth, bound for guest depth-only draws when in-PS float24
-  // conversion is active and the depth buffer is D24FS8. Mirrors the DXBC
-  // backend's float24_{truncate,round}_ps.
+  // conversion is active and the depth buffer is D24FS8.
   VkShaderModule float24_truncate_fragment_shader_ = VK_NULL_HANDLE;
   VkShaderModule float24_round_fragment_shader_ = VK_NULL_HANDLE;
 

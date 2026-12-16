@@ -663,7 +663,7 @@ void MetalCommandProcessor::SetPipelineFragmentShader(
   request.fragment_library =
       request.fragment_function && SpirvShaderTranslator::Modification(
                                        pixel_translation->modification())
-                                       .pixel.alpha_7e3_companions()
+                                       .pixel.alpha_7e3_companions
           ? static_cast<const MetalShader::MetalTranslation*>(pixel_translation)
                 ->metal_library()
           : nullptr;
@@ -905,7 +905,7 @@ void MetalCommandProcessor::ApplyColorAttachmentState(
     const PipelineCompileRequest& request) {
   uint32_t shader_blended = SpirvShaderTranslator::Modification(
                                 request.description.pixel_shader_modification)
-                                .pixel.alpha_7e3_companions();
+                                .pixel.alpha_7e3_companions;
   for (uint32_t i = 0; i < 4; ++i) {
     auto* color_attachment = attachments->object(i);
     MTL::PixelFormat color_format =
@@ -1049,8 +1049,7 @@ MetalCommandProcessor::CreateTessellationPipelineState(
   // Patches are drawn without a control point index buffer.
   desc->setTessellationControlPointIndexType(
       MTL::TessellationControlPointIndexTypeNone);
-  // The domain shaders declare VertexOrderCw, like the Direct3D 12 hull
-  // shaders' triangle_cw.
+  // The domain shaders declare VertexOrderCw.
   desc->setTessellationOutputWindingOrder(MTL::WindingClockwise);
 
   ApplyColorAttachmentState(desc->colorAttachments(), request);
@@ -1297,8 +1296,7 @@ bool MetalCommandProcessor::DumpEdramSnapshotToFile(
 void MetalCommandProcessor::RestoreEdramSnapshot(const void* snapshot) {
   // Restore the guest EDRAM snapshot captured in the trace into the Metal
   // render-target cache so that subsequent host render targets created from
-  // EDRAM (via LoadTiledData) see the same initial contents as other
-  // backends like D3D12.
+  // EDRAM (via LoadTiledData) see the same initial contents as on Vulkan.
   if (!snapshot) {
     XELOGW(
         "MetalCommandProcessor::RestoreEdramSnapshot called with null "
@@ -1326,8 +1324,8 @@ void MetalCommandProcessor::RestoreEdramSnapshot(const void* snapshot) {
 
 void MetalCommandProcessor::ClearCaches() {
   CommandProcessor::ClearCaches();
-  // TODO(wmarti): Add cache_clear_requested_ flag like D3D12 for deferred
-  // clearing of pipeline caches, texture caches, etc.
+  // TODO(wmarti): Add a cache_clear_requested_ flag for deferred clearing of
+  // pipeline caches, texture caches, etc.
 }
 
 void MetalCommandProcessor::InvalidateGpuMemory() {
@@ -1338,7 +1336,7 @@ void MetalCommandProcessor::InvalidateGpuMemory() {
 
 void MetalCommandProcessor::ClearReadbackBuffers() {
   // TODO(wmarti): Implement readback buffer clearing when resolve readback
-  // is added. See D3D12's readback_buffers_.
+  // is added.
 }
 
 ui::metal::MetalProvider& MetalCommandProcessor::GetMetalProvider() const {
@@ -1554,7 +1552,7 @@ bool MetalCommandProcessor::SetupContext() {
     return false;
   }
 
-  // Initialize primitive processor (index/primitive conversion like D3D12).
+  // Initialize primitive processor (index/primitive conversion).
   primitive_processor_ = std::make_unique<MetalPrimitiveProcessor>(
       *this, *register_file_, *memory_, trace_writer_, *shared_memory_);
   if (!primitive_processor_->Initialize()) {
@@ -1729,22 +1727,18 @@ MetalCommandProcessor::CreateSpirvShaderTranslator() const {
       spirv_translator_features_,
       spirv_translator_native_2x_msaa_,  // native_2x_msaa_with_att
       false,                             // native_2x_msaa_no_att
-      false,  // edram_fragment_shader_interlock (host RT path)
       cvars::precise_interpolation, spirv_translator_resolution_scale_x_,
       spirv_translator_resolution_scale_y_);
 }
 
 bool MetalCommandProcessor::InitializeShaderTranslation() {
-  // Initialize DXBC shader translator (use Apple vendor ID for Metal)
+  // Initialize the shader translator (use Apple vendor ID for Metal)
   // Must query render_target_cache_ for actual runtime parameters.
-  // Metal doesn't use ROV (rasterizer ordered views) path.
-  bool edram_rov_used = false;
-
   // gamma_render_target_as_unorm8: When true, shaders include code to convert
   // linear -> gamma for 8-bit gamma render targets. When false, we use 16-bit
   // UNORM format where hardware handles gamma implicitly.
-  bool gamma_render_target_as_unorm8 = !(
-      edram_rov_used || render_target_cache_->gamma_render_target_as_unorm16());
+  bool gamma_render_target_as_unorm8 =
+      !render_target_cache_->gamma_render_target_as_unorm16();
 
   XELOGI("Shader translator init: gamma_as_unorm8={}, msaa_2x={}, scale={}x{}",
          gamma_render_target_as_unorm8,
@@ -1754,8 +1748,6 @@ bool MetalCommandProcessor::InitializeShaderTranslation() {
 
   // Enable all features as a baseline, then disable what Metal doesn't need.
   SpirvShaderTranslator::Features spirv_features(true);
-  // Not using fragment shader interlock — we use host render targets.
-  spirv_features.fragment_shader_sample_interlock = false;
   // Barycentric interpolation isn't needed.
   spirv_features.fragment_shader_barycentric = false;
   // Metal fast-math doesn't guarantee IEEE NaN/Inf preservation.
@@ -2189,7 +2181,7 @@ void MetalCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
 
   // Push the rendered frame to the presenter's guest output mailbox
   // This is required for trace dumps to capture the output. Use the
-  // MetalRenderTargetCache color target (like D3D12) rather than the
+  // MetalRenderTargetCache color target rather than the
   // legacy standalone render_target_texture_.
   auto* presenter =
       static_cast<ui::metal::MetalPresenter*>(graphics_system_->presenter());
@@ -2728,7 +2720,7 @@ bool MetalCommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
   }
   memexport_ranges_awaited_ =
       IsMemexportAwaited(memexport_used_vertex, memexport_used_pixel);
-  // Primitive/index processing (like D3D12/Vulkan).
+  // Primitive/index processing (like Vulkan).
   PrimitiveProcessor::ProcessingResult primitive_processing_result;
   if (!primitive_processor_) {
     XELOGE("IssueDraw: primitive processor is not initialized");
@@ -2763,7 +2755,7 @@ bool MetalCommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
     }
   }
 
-  // Configure render targets via MetalRenderTargetCache, similar to D3D12.
+  // Configure render targets via MetalRenderTargetCache.
   if (render_target_cache_) {
     auto normalized_depth_control = draw_util::GetNormalizedDepthControl(regs);
     uint32_t ps_writes_color_targets =
@@ -2897,7 +2889,7 @@ void MetalCommandProcessor::ComputeDrawViewportInfo(
       texture_cache_ ? texture_cache_->draw_resolution_scale_y_divisor()
                      : divisors::MagicDiv(1),
       true, kViewportBoundsMax, kViewportBoundsMax, false,
-      normalized_depth_control, convert_z_to_float24, true,
+      normalized_depth_control, convert_z_to_float24,
       pixel_shader && pixel_shader->writes_depth(), false);
   gviargs.SetupRegisterValues(regs, false,
                               /*raw_clipping_supported=*/true);
@@ -4620,7 +4612,7 @@ MetalCommandProcessor::GetCurrentSpirvPixelShaderModification(
       alpha_7e3_blended |= UINT32_C(1) << i;
     }
   }
-  modification.pixel.set_alpha_7e3_companions(alpha_7e3_blended);
+  modification.pixel.alpha_7e3_companions = alpha_7e3_blended;
 
   bool rt0_minmax_premult_rgb_expected = false;
   bool rt0_minmax_premult_a_expected = false;
@@ -4661,8 +4653,8 @@ MetalCommandProcessor::GetCurrentSpirvPixelShaderModification(
       (((normalized_color_mask >> 8) & 0xF) ? 4 : 0) |
       (((normalized_color_mask >> 12) & 0xF) ? 8 : 0);
 
-  modification.pixel.set_fetch_2d_as_3d(
-      draw_util::IsFetch2DFrom3D(shader, regs));
+  modification.pixel.fetch_2d_as_3d =
+      uint32_t(draw_util::IsFetch2DFrom3D(shader, regs));
 
   return modification;
 }
@@ -5006,6 +4998,13 @@ void MetalCommandProcessor::UpdateSpirvSystemConstantValues(
             xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT_AS_16_16_16_16) {
       flags |= SpirvShaderTranslator::kSysFlag_ConvertColor0To7e3 << i;
     }
+  }
+  // Toggleable at run time.
+  if (cvars::draw_resolution_scaled_texture_offsets) {
+    flags |= SpirvShaderTranslator::kSysFlag_ScaledTextureOffsets;
+  }
+  if (cvars::draw_resolution_native_distortion_lod) {
+    flags |= SpirvShaderTranslator::kSysFlag_NativeDistortionLod;
   }
 
   // Vertex index loading for VS-based primitive expansion (point sprites,
