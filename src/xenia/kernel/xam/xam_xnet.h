@@ -11,6 +11,8 @@
 #define XENIA_KERNEL_XAM_XAM_XNET_H_
 
 #include <memory>
+#include <string>
+#include <vector>
 
 #include "xenia/kernel/xobject.h"
 #include "xenia/net/xnet.h"
@@ -40,6 +42,23 @@ std::unique_ptr<net::XNet> CreateXNet(KernelState* kernel_state, uint16_t port);
 // The running title's XNet, started on first use. Null when it is off
 // or could not start, then the title gets no network at all.
 std::shared_ptr<net::XNet> GetXNet(KernelState* kernel_state);
+
+// XTitleServerCreateEnumerator opens an XLIVEBASE enumerator with this
+// message.
+inline constexpr uint32_t kTitleServerEnumerateMessage = 0x58039;
+// That enumerator, which lists the servers network_title_servers names.
+X_STATUS CreateTitleServerEnumerator(KernelState* kernel_state,
+                                     uint32_t user_index, uint32_t item_count,
+                                     uint32_t flags, uint32_t extra_size,
+                                     uint32_t& handle);
+
+// A title server: its IPv4 in host order and its info.
+struct ListedTitleServer {
+  uint32_t address = 0;
+  std::string info;
+};
+// The servers listed in network_title_servers.
+std::vector<ListedTitleServer> ListTitleServers();
 
 // Hands a title with its own network stack, such as the original Xbox
 // emulator, the raw Ethernet frames that arrive on the LAN.
