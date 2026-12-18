@@ -43,7 +43,8 @@ GuestSpirvShaderCache::CreateWorkerTranslator() const {
 
 uint64_t GuestSpirvShaderCache::GetVertexShaderModification(
     const Shader& shader, Shader::HostVertexShaderType host_vertex_shader_type,
-    uint32_t interpolator_mask, bool ps_param_gen_used) const {
+    uint32_t interpolator_mask, bool ps_param_gen_used,
+    uint64_t pixel_shader_modification) const {
   assert_true(shader.type() == xenos::ShaderType::kVertex);
   assert_true(shader.is_ucode_analyzed());
   const auto& regs = register_file_;
@@ -104,12 +105,77 @@ uint64_t GuestSpirvShaderCache::GetVertexShaderModification(
 
   modification.vertex.fetch_2d_as_3d = uint32_t(IsFetch2DFrom3D(shader));
 
+  // Written even when an expanding geometry shader writes its own.
+  modification.vertex.flat_interpolator_copies =
+      uint32_t(translator_->UsesFlatInterpolatorCopies(
+          SpirvShaderTranslator::Modification(pixel_shader_modification)));
+
   return modification.value;
 }
 
 bool GuestSpirvShaderCache::IsFetch2DFrom3D(const Shader& shader) const {
   return translator_->features().fetch_2d_as_3d &&
          draw_util::IsFetch2DFrom3D(shader, register_file_);
+}
+
+uint32_t GuestSpirvShaderCache::GetAlpha7e3ShaderBlendedTargets(
+    const Shader& shader, uint32_t normalized_color_mask) const {
+  const auto& regs = register_file_;
+  uint32_t targets = 0;
+  for (uint32_t i = 0; i < xenos::kMaxColorRenderTargets; ++i) {
+    if (!shader.writes_color_target(i) ||
+        !((normalized_color_mask >> (4 * i + 3)) & 1)) {
+      continue;
+    }
+    xenos::ColorRenderTargetFormat color_format =
+        regs.Get<reg::RB_COLOR_INFO>(reg::RB_COLOR_INFO::rt_register_indices[i])
+            .color_format;
+    if (color_format != xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT &&
+        color_format !=
+            xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT_AS_16_16_16_16) {
+      continue;
+    }
+    auto blend_control = regs.Get<reg::RB_BLENDCONTROL>(
+        reg::RB_BLENDCONTROL::rt_register_indices[i]);
+    // Blending off, source * ONE + destination * ZERO for color and alpha.
+    if ((blend_control.value & 0x1FFF1FFF) == 0x00010001) {
+      continue;
+    }
+    // Fixed-function blending keeps the alpha at 2 bits when it gives 0, the
+    // destination or the 2-bit source of k_2_10_10_10_FLOAT.
+    bool source_2_bit =
+        color_format == xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT;
+    xenos::BlendOp alpha_op = blend_control.alpha_comb_fcn;
+    bool alpha_min_max =
+        alpha_op == xenos::BlendOp::kMin || alpha_op == xenos::BlendOp::kMax;
+    bool alpha_source =
+        blend_control.alpha_srcblend == xenos::BlendFactor::kOne;
+    bool alpha_dest = blend_control.alpha_destblend == xenos::BlendFactor::kOne;
+    bool alpha_fixed_function = false;
+    if ((alpha_source ||
+         blend_control.alpha_srcblend == xenos::BlendFactor::kZero) &&
+        (alpha_dest ||
+         blend_control.alpha_destblend == xenos::BlendFactor::kZero)) {
+      // Fixed-function MIN and MAX don't apply the factors and the float16
+      // render target doesn't clamp.
+      if (alpha_source) {
+        alpha_fixed_function =
+            source_2_bit &&
+            (alpha_dest ? alpha_min_max
+                        : alpha_op == xenos::BlendOp::kAdd ||
+                              alpha_op == xenos::BlendOp::kSubtract);
+      } else {
+        alpha_fixed_function =
+            alpha_dest ? alpha_op == xenos::BlendOp::kAdd ||
+                             alpha_op == xenos::BlendOp::kRevSubtract
+                       : !alpha_min_max;
+      }
+    }
+    if (!alpha_fixed_function) {
+      targets |= UINT32_C(1) << i;
+    }
+  }
+  return targets;
 }
 
 uint64_t GuestSpirvShaderCache::GetPixelShaderModification(
@@ -164,20 +230,38 @@ uint64_t GuestSpirvShaderCache::GetPixelShaderModification(
             : (host_.depth_float24_round()
                    ? DepthStencilMode::kFloat24Rounding
                    : DepthStencilMode::kFloat24Truncating);
+  } else if (apply_polygon_offset_in_shader) {
+    modification.pixel.depth_stencil_mode = DepthStencilMode::kPolygonOffset;
+  } else if (host_.early_depth_stencil_hint_supported() &&
+             shader.implicit_early_z_write_allowed() &&
+             (!shader.writes_color_target(0) ||
+              !draw_util::DoesCoverageDependOnAlpha(
+                  regs.Get<reg::RB_COLORCONTROL>()))) {
+    modification.pixel.depth_stencil_mode = DepthStencilMode::kEarlyHint;
   } else {
-    if (apply_polygon_offset_in_shader) {
-      modification.pixel.depth_stencil_mode = DepthStencilMode::kPolygonOffset;
-    } else {
-      // kEarlyHint triggers a GPU fault on nvidia (Alan Wake gameplay), so
-      // use the safe alternative.
-      modification.pixel.depth_stencil_mode = DepthStencilMode::kNoModifiers;
-    }
+    modification.pixel.depth_stencil_mode = DepthStencilMode::kNoModifiers;
   }
+
+  modification.pixel.color_targets_used =
+      (((normalized_color_mask >> 0) & 0xF) ? 1 : 0) |
+      (((normalized_color_mask >> 4) & 0xF) ? 2 : 0) |
+      (((normalized_color_mask >> 8) & 0xF) ? 4 : 0) |
+      (((normalized_color_mask >> 12) & 0xF) ? 8 : 0);
+  bool alpha_7e3_framebuffer_fetch =
+      translator_->features().alpha_7e3_framebuffer_fetch;
+  modification.pixel.alpha_7e3_companions =
+      (alpha_7e3_framebuffer_fetch
+           ? GetAlpha7e3ShaderBlendedTargets(shader, normalized_color_mask)
+           : host_.alpha_7e3_companions()) &
+      shader.writes_color_targets() & modification.pixel.color_targets_used;
 
   // MIN/MAX blend ignores fixed-function factors on the host, but the Xbox
   // 360 applies them. When the destination factor is ONE we pre-multiply the
-  // shader output by the source alpha. Only RT0 is supported for now.
-  if (shader.writes_color_target(0)) {
+  // shader output by the source alpha. Only RT0 is supported for now. A target
+  // the shader blends itself applies the factors there.
+  if (shader.writes_color_target(0) &&
+      !(alpha_7e3_framebuffer_fetch &&
+        (modification.pixel.alpha_7e3_companions & 1))) {
     auto blend_control = regs.Get<reg::RB_BLENDCONTROL>(
         reg::RB_BLENDCONTROL::rt_register_indices[0]);
     bool color_min_max = blend_control.color_comb_fcn == xenos::BlendOp::kMin ||
@@ -238,14 +322,6 @@ uint64_t GuestSpirvShaderCache::GetPixelShaderModification(
     }
   }
 
-  modification.pixel.color_targets_used =
-      (((normalized_color_mask >> 0) & 0xF) ? 1 : 0) |
-      (((normalized_color_mask >> 4) & 0xF) ? 2 : 0) |
-      (((normalized_color_mask >> 8) & 0xF) ? 4 : 0) |
-      (((normalized_color_mask >> 12) & 0xF) ? 8 : 0);
-  modification.pixel.alpha_7e3_companions =
-      host_.alpha_7e3_companions() & shader.writes_color_targets() &
-      modification.pixel.color_targets_used;
   modification.pixel.fetch_2d_as_3d = uint32_t(IsFetch2DFrom3D(shader));
   // A clear param_shade bit makes the interpolator flat.
   modification.pixel.interpolators_flat =
@@ -306,6 +382,8 @@ bool GuestSpirvShaderCache::GetGeometryShaderKey(
   key.discard_band_cull_distances =
       vertex_mod.vertex.discard_band_cull_distances;
   key.precise_interpolation = uint32_t(precise_interpolation);
+  key.flat_interpolator_copies =
+      uint32_t(translator_->UsesFlatInterpolatorCopies(pixel_mod));
   key_out = key;
   return true;
 }

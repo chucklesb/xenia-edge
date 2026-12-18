@@ -65,10 +65,18 @@ DEFINE_int32(
     "the number of threads explicitly (up to the number of logical CPU cores), "
     "0 to disable multithreaded pipeline creation.",
     "Vulkan");
+DEFINE_bool(
+    vulkan_precise_interpolation, true,
+    "NVIDIA GPUs only. Avoid hardware interpolation precision differences in "
+    "pixel shader inputs. Fixes noise artifacts in games like Perfect Dark and "
+    "Tenchu Z that do exact equality comparisons on interpolated values. "
+    "Interpolates manually with fragment shader barycentrics "
+    "(VK_KHR_fragment_shader_barycentric) where supported, otherwise a "
+    "geometry shader makes values that are equal at every vertex exact.",
+    "Vulkan");
 
 DECLARE_bool(vulkan_dynamic_rendering);
 DECLARE_bool(spirv_disable_rounding_mode_rte);
-DECLARE_bool(precise_interpolation);
 
 namespace xe {
 namespace gpu {
@@ -85,7 +93,7 @@ VulkanPipelineCache::VulkanPipelineCache(
       guest_shader_vertex_stages_(guest_shader_vertex_stages),
       zpd_hybrid_supported_(zpd_hybrid_supported),
       precise_interpolation_(
-          cvars::precise_interpolation &&
+          cvars::vulkan_precise_interpolation &&
           command_processor.GetVulkanDevice()->properties().vendorID ==
               uint32_t(ui::GraphicsProvider::GpuVendorID::kNvidia)),
       guest_shader_cache_(*this, register_file, render_target_cache) {}
@@ -491,11 +499,12 @@ VulkanShader* VulkanPipelineCache::LoadShader(xenos::ShaderType shader_type,
 SpirvShaderTranslator::Modification
 VulkanPipelineCache::GetCurrentVertexShaderModification(
     const Shader& shader, Shader::HostVertexShaderType host_vertex_shader_type,
-    uint32_t interpolator_mask, bool ps_param_gen_used) const {
+    uint32_t interpolator_mask, bool ps_param_gen_used,
+    SpirvShaderTranslator::Modification pixel_shader_modification) const {
   return SpirvShaderTranslator::Modification(
       guest_shader_cache_.GetVertexShaderModification(
-          shader, host_vertex_shader_type, interpolator_mask,
-          ps_param_gen_used));
+          shader, host_vertex_shader_type, interpolator_mask, ps_param_gen_used,
+          pixel_shader_modification.value));
 }
 
 SpirvShaderTranslator::Modification
@@ -1696,9 +1705,9 @@ VkShaderModule VulkanPipelineCache::GetGeometryShader(GeometryShaderKey key) {
           bool(key.z_clip_distances), bool(key.guard_band_clip_distances),
           bool(key.discard_band_cull_distances), bool(key.has_vertex_kill_and),
           bool(key.has_point_size), bool(key.has_point_coordinates),
-          bool(key.precise_interpolation), spirv_version_,
-          denorm_flush_to_zero_float32_, signed_zero_inf_nan_preserve_float32_,
-          rounding_mode_rte_float32_);
+          bool(key.precise_interpolation), bool(key.flat_interpolator_copies),
+          spirv_version_, denorm_flush_to_zero_float32_,
+          signed_zero_inf_nan_preserve_float32_, rounding_mode_rte_float32_);
 
   // With --dump_shaders, write the built-in GS SPIR-V for signature checks.
   if (!cvars::dump_shaders.empty() && !shader_code.empty()) {
