@@ -2185,7 +2185,7 @@ bool Emulator::ExceptionCallback(Exception* ex) {
     // other fibers alive.
     if (auto* fiber_self = kernel::XThread::GetCurrentFiberThread()) {
       // ASLR moves the absolute PC each run, so log a stable module offset that
-      // resolves against the pdb with "ln xenia_edge+<offset>".
+      // resolves against the pdb with "ln xenia+<offset>".
       uint64_t module_base = 0;
 #if XE_PLATFORM_WIN32 == 1
       module_base = reinterpret_cast<uint64_t>(GetModuleHandleW(nullptr));
@@ -2547,36 +2547,34 @@ bool Emulator::PlayBootAnimation() {
   auto xboxkrnl =
       kernel_state_->GetKernelModule<kernel::xboxkrnl::XboxkrnlModule>(
           "xboxkrnl.exe");
-  auto animation_thread =
-      xboxkrnl->StartBootAnimation(animation, /*main_thread=*/false);
-  if (!animation_thread) {
-    kernel_state_->UnloadUserModule(animation);
-    return false;
-  }
 
   uint32_t logo = 0;
   title->GetOptHeader(XEX_HEADER_XBOX360_LOGO, &logo);
-  const uint32_t first_frame = xe::logging::GetFrameNumber();
   // Does what xam's title startup routine does before the entry point.
   auto loader = kernel::object_ref<kernel::XHostThread>(new kernel::XHostThread(
       kernel_state_.get(), 128 * 1024, 0,
-      [this, xboxkrnl, animation, animation_thread, logo, first_frame,
-       main_thread = main_thread_]() {
-        // Its startup clears an end request made before its first frame.
-        uint64_t timeout = static_cast<uint64_t>(-100000ll);
-        while (xe::logging::GetFrameNumber() == first_frame &&
-               animation_thread->Wait(3, 1, 0, &timeout) == X_STATUS_TIMEOUT) {
-        }
-        if (logo) {
-          auto header =
-              memory_->TranslateVirtual<const xex2_opt_ms_logo*>(logo);
-          constexpr uint32_t kLogoOffset = offsetof(xex2_opt_ms_logo, logo);
-          if (header->section_size > kLogoOffset) {
-            xboxkrnl->SetBootAnimationLogo(logo + kLogoOffset,
-                                           header->logo_size);
+      [this, xboxkrnl, animation, logo, main_thread = main_thread_]() {
+        if (auto animation_thread = xboxkrnl->StartBootAnimation(
+                animation, /*main_thread=*/false)) {
+          const uint32_t first_frame = xe::logging::GetFrameNumber();
+          animation_thread->Resume();
+          // Its startup clears an end request made before its first frame.
+          uint64_t timeout = static_cast<uint64_t>(-100000ll);
+          while (xe::logging::GetFrameNumber() == first_frame &&
+                 animation_thread->Wait(3, 1, 0, &timeout) ==
+                     X_STATUS_TIMEOUT) {
           }
+          if (logo) {
+            auto header =
+                memory_->TranslateVirtual<const xex2_opt_ms_logo*>(logo);
+            constexpr uint32_t kLogoOffset = offsetof(xex2_opt_ms_logo, logo);
+            if (header->section_size > kLogoOffset) {
+              xboxkrnl->SetBootAnimationLogo(logo + kLogoOffset,
+                                             header->logo_size);
+            }
+          }
+          xboxkrnl->EndBootAnimation(0);
         }
-        xboxkrnl->EndBootAnimation(0);
         kernel_state_->UnloadUserModule(animation);
         main_thread->Resume();
         return 0;
@@ -2585,11 +2583,9 @@ bool Emulator::PlayBootAnimation() {
   loader->set_name("Boot Animation Loader");
   if (XFAILED(loader->Create())) {
     XELOGE("Could not create the boot animation loader thread");
-    animation_thread->Terminate(0);
     kernel_state_->UnloadUserModule(animation);
     return false;
   }
-  animation_thread->Resume();
   return true;
 }
 
@@ -2695,9 +2691,6 @@ X_STATUS Emulator::PrepareLaunch(const std::filesystem::path& path,
            xe::strip_pii(xe::path_to_utf8(path)));
     kernel_state_->UnloadUserModule(module, false);
     kernel_state_->content_manager()->CloseContent("UPDATE");
-    // Its image is freed with its last reference, which has to go before the
-    // reload maps the image at the same address.
-    module = nullptr;
     module = kernel_state_->LoadUserModule(module_path);
     if (!module) {
       XELOGE("Failed to load user module {}",
