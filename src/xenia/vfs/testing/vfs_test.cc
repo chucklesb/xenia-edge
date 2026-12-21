@@ -526,6 +526,7 @@ TEST_CASE("XEX allowed media", "[xex]") {
     REQUIRE(m);
     REQUIRE(m->allowed_media_types == 0x18000000);
     REQUIRE(m->RunsFromPackageOnly());
+    REQUIRE(!m->RunsFromDiscOnly());
   }
 
   SECTION("A disc title, or one converted to Games on Demand, does not") {
@@ -534,7 +535,15 @@ TEST_CASE("XEX allowed media", "[xex]") {
       auto m = ExtractXexMetadata(xex.data(), xex.size());
       REQUIRE(m);
       REQUIRE(!m->RunsFromPackageOnly());
+      REQUIRE(m->RunsFromDiscOnly() == (media == 0x00000004));
     }
+  }
+
+  SECTION("An executable allowed on any media is not from a disc") {
+    const auto xex = MakeXex(0xFFFFFFFF);
+    auto m = ExtractXexMetadata(xex.data(), xex.size());
+    REQUIRE(m);
+    REQUIRE(!m->RunsFromDiscOnly());
   }
 
   SECTION("Security info past the header allows nothing") {
@@ -543,6 +552,7 @@ TEST_CASE("XEX allowed media", "[xex]") {
     REQUIRE(m);
     REQUIRE(m->allowed_media_types == 0);
     REQUIRE(!m->RunsFromPackageOnly());
+    REQUIRE(!m->RunsFromDiscOnly());
   }
 }
 
@@ -827,6 +837,43 @@ TEST_CASE("Host path device reports the space of the host volume",
   }
 
   std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("Content partition shows only packages as files", "[host_path]") {
+  struct TemporaryDirectory {
+    std::filesystem::path path =
+        std::filesystem::temp_directory_path() /
+        ("xenia-vfs-content-" +
+         std::to_string(
+             std::chrono::steady_clock::now().time_since_epoch().count()));
+    ~TemporaryDirectory() {
+      std::error_code error;
+      std::filesystem::remove_all(path, error);
+    }
+  } temporary;
+  const auto title = temporary.path / "0000000000000000" / "12345678";
+  REQUIRE(std::filesystem::create_directories(title / "00000001" / "Save.dat"));
+  REQUIRE(std::filesystem::create_directories(title / "00000002"));
+  std::ofstream(title / "00000001" / "Save.dat" / "Save.dat")
+      << std::string(0x800, 'x');
+  std::ofstream(title / "00000002" / "first") << "data";
+
+  HostPathDevice device("test:", temporary.path, false, true);
+  REQUIRE(device.Initialize());
+
+  Entry* save =
+      device.ResolvePath("0000000000000000\\12345678\\00000001\\Save.dat");
+  REQUIRE(save);
+  REQUIRE(!(save->attributes() & kFileAttributeDirectory));
+  REQUIRE(save->size() == 0xF000);
+
+  // The type folder holds a single file, as a package folder does.
+  Entry* type = device.ResolvePath("0000000000000000\\12345678\\00000002");
+  REQUIRE(type);
+  REQUIRE((type->attributes() & kFileAttributeDirectory));
+  REQUIRE(type->GetChild("first"));
+  REQUIRE(type->CreateEntry("second", kFileAttributeNormal));
+  REQUIRE(std::filesystem::exists(title / "00000002" / "second"));
 }
 
 TEST_CASE("Host path rename checks the target name", "[vfs_rename]") {

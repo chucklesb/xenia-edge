@@ -5968,7 +5968,9 @@ void VulkanCommandProcessor::CollectCompletedGpuTimeQueries() {
   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
   const double period = vulkan_device->properties().timestampPeriod;
   const uint64_t completed = GetCompletedSubmission();
-  for (uint32_t slot = 0; slot < kGpuTimeQuerySubmissions; ++slot) {
+  // Oldest submission first.
+  for (uint32_t i = 0; i < kGpuTimeQuerySubmissions; ++i) {
+    uint32_t slot = (gpu_time_query_slot_ + i) % kGpuTimeQuerySubmissions;
     uint64_t submission = gpu_time_query_submissions_[slot];
     if (!submission || submission > completed) {
       continue;
@@ -5979,10 +5981,30 @@ void VulkanCommandProcessor::CollectCompletedGpuTimeQueries() {
                                   sizeof(uint64_t),
                                   VK_QUERY_RESULT_64_BIT) == VK_SUCCESS &&
         timestamps[1] > timestamps[0]) {
-      gpu_time_total_ns_ += uint64_t((timestamps[1] - timestamps[0]) * period);
+      // A submission can start before the previous one ends. Submissions end in
+      // order, so an earlier end means the timestamps have wrapped around.
+      uint64_t start = timestamps[1] >= gpu_time_last_end_
+                           ? std::max(timestamps[0], gpu_time_last_end_)
+                           : timestamps[0];
+      gpu_time_total_ns_ += uint64_t((timestamps[1] - start) * period);
+      gpu_time_last_end_ = timestamps[1];
     }
     gpu_time_query_submissions_[slot] = 0;
   }
+}
+
+bool VulkanCommandProcessor::AwaitHostGpuTotals(HostGpuTotals& totals_out) {
+  if (gpu_time_query_pool_ == VK_NULL_HANDLE ||
+      !AwaitAllQueueOperationsCompletion()) {
+    return false;
+  }
+  CollectCompletedGpuTimeQueries();
+  totals_out.busy_ns = gpu_time_total_ns_;
+  totals_out.submissions = GetCompletedSubmission();
+  totals_out.untimed_submissions = gpu_time_untimed_submissions_;
+  totals_out.render_passes = render_passes_total_;
+  totals_out.pipelines = pipeline_cache_->pipeline_count();
+  return true;
 }
 
 bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
@@ -6919,8 +6941,8 @@ void VulkanCommandProcessor::UpdateSystemConstantValues(
   }
 
   // Mapping to guest pixels for the geometry shaders of rectangles and single
-  // quads to cover whole guest pixels with resolution scaling. With
-  // multisampling, only some samples of a pixel on an edge may be covered,
+  // quads or triangles to cover whole guest pixels with resolution scaling.
+  // With multisampling, only some samples of a pixel on an edge may be covered,
   // which a guest pixel spanning multiple host pixels can't reproduce -
   // covering all of them is closer than leaving the host pixels before the
   // edge unwritten.
@@ -6928,9 +6950,11 @@ void VulkanCommandProcessor::UpdateSystemConstantValues(
   float rect_snap_ndc_to_guest_offset[2] = {};
   float rect_snap_quantization = 0.0f;
   float rect_snap_center_offset = 0.0f;
-  if ((vgt_draw_initiator.prim_type == xenos::PrimitiveType::kRectangleList ||
-       primitive_processing_result.IsQuadSized()) &&
-      (draw_resolution_scale_x > 1 || draw_resolution_scale_y > 1)) {
+  if ((draw_resolution_scale_x > 1 || draw_resolution_scale_y > 1) &&
+      (vgt_draw_initiator.prim_type == xenos::PrimitiveType::kRectangleList ||
+       primitive_processing_result.MayBeScreenPass(
+           draw_util::IsOpaqueColorOnlyDraw(regs, normalized_depth_control,
+                                            normalized_color_mask)))) {
     for (uint32_t i = 0; i < 2; ++i) {
       float axis_scale =
           float(i ? draw_resolution_scale_y : draw_resolution_scale_x);
