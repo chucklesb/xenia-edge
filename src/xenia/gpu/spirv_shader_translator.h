@@ -391,7 +391,8 @@ class SpirvShaderTranslator : public ShaderTranslator {
     // For snapping rectangles to whole guest pixels in the geometry shader
     // with resolution scaling. The position in guest pixels of the render
     // target, with the half-pixel offset, is NDC * scale + offset. All zero
-    // when not snapping.
+    // when not snapping. The scale also tells pixel shaders if the draw may be
+    // snapped.
     float rect_snap_ndc_to_guest_scale[2];
     float rect_snap_ndc_to_guest_offset[2];
     // Vertex position quantization steps per pixel and the half-pixel offset
@@ -399,6 +400,16 @@ class SpirvShaderTranslator : public ShaderTranslator {
     float rect_snap_quantization;
     float rect_snap_center_offset;
     float rect_snap_padding[2];
+  };
+
+  // The members of SystemConstants describing the textures a pixel shader uses,
+  // zero for the others, as 32-bit specialization constants with the index of
+  // the dword here as the ID. They replace the system constants if enabled is
+  // set, which lets the host compiler drop the paths the textures don't need.
+  struct TextureStateSpecialization {
+    uint32_t texture_swizzled_signs[8];
+    uint32_t texture_integer_scale_bits[32];
+    uint32_t enabled;
   };
 
   // For host render targets, how the pixel shader converts the color to what
@@ -604,6 +615,10 @@ class SpirvShaderTranslator : public ShaderTranslator {
     // backend disables fixed-function blending for them and provides
     // kDescriptorSetBlendControl.
     bool alpha_7e3_framebuffer_fetch = false;
+
+    // Pixel shaders have the specialization constants of
+    // TextureStateSpecialization.
+    bool texture_state_specialization = false;
   };
 
   SpirvShaderTranslator(const Features& features,
@@ -1117,6 +1132,10 @@ class SpirvShaderTranslator : public ShaderTranslator {
                                  xenos::TextureFilter min_filter,
                                  xenos::TextureFilter mip_filter,
                                  xenos::AnisoFilter aniso_filter);
+  // With texture state specialization, the dword at the offset in
+  // TextureStateSpecialization if the pipeline is specialized, otherwise
+  // |value| loaded from the system constants.
+  spv::Id SpecializeTextureState(spv::Id value, size_t specialization_offset);
   // `texture_parameters` need to be set up except for `sampler`, which will be
   // set internally, optionally doing linear interpolation between the an
   // existing value and the new one (the result location may be the same as for
@@ -1190,8 +1209,10 @@ class SpirvShaderTranslator : public ShaderTranslator {
   // Whether the main pixel shader runs at host pixels that may be away from the
   // guest pixel center.
   bool IsGuestPixelCenterCorrectionPossible() const;
-  // Whether point sampled fetches at an interpolated coordinate pick the guest
-  // texel sampled at the guest pixel center, rather than at the host pixel.
+  // Whether point sampled fetches at an interpolated coordinate may need to
+  // pick the guest texel sampled at the guest pixel center, rather than at the
+  // host pixel. Without texture_point_snap, only textures that aren't
+  // resolution-scaled do, in draws that may be snapped to whole guest pixels.
   bool IsGuestPixelCenterFetchNeeded() const;
   // Whether interpolants that may reach a vertex fetch address are taken at the
   // guest pixel center, rather than at the host pixel.
@@ -1324,6 +1345,7 @@ class SpirvShaderTranslator : public ShaderTranslator {
     kSystemConstantParamGenWindowOffset,
     kSystemConstantColorAlphaExpBias,
     kSystemConstantColorUnormMax,
+    kSystemConstantRectSnapNdcToGuestScale,
   };
   spv::Id uniform_system_constants_;
   spv::Id uniform_float_constants_;
@@ -1373,6 +1395,11 @@ class SpirvShaderTranslator : public ShaderTranslator {
   std::array<spv::Id, xenos::kMaxInterpolators>
       input_interpolators_first_vertex_;
   spv::Id input_interpolators_equal_;
+
+  // The specialization constant for each dword of TextureStateSpecialization,
+  // spv::NoResult until something uses it.
+  std::array<spv::Id, sizeof(TextureStateSpecialization) / sizeof(uint32_t)>
+      spec_constants_texture_state_;
 
   // VS output or PS input, only the ones that are needed (spv::NoResult for the
   // unneeded interpolators), indexed by the guest interpolator index - float4.

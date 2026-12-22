@@ -362,6 +362,7 @@ void SpirvShaderTranslator::Reset() {
   std::ranges::fill(input_interpolators_per_vertex_, spv::NoResult);
   std::ranges::fill(input_interpolators_first_vertex_, spv::NoResult);
   input_interpolators_equal_ = spv::NoResult;
+  std::ranges::fill(spec_constants_texture_state_, spv::NoResult);
   std::ranges::fill(input_output_interpolators_, spv::NoResult);
   std::ranges::fill(var_main_rect_list_guest_interpolators_, spv::NoResult);
   output_point_coordinates_ = spv::NoResult;
@@ -691,6 +692,8 @@ void SpirvShaderTranslator::StartTranslation() {
        type_float4_},
       {"color_unorm_max", offsetof(SystemConstants, color_unorm_max),
        type_uint4_},
+      {"rect_snap_ndc_to_guest_scale",
+       offsetof(SystemConstants, rect_snap_ndc_to_guest_scale), type_float2_},
   };
   id_vector_temp_.clear();
   id_vector_temp_.reserve(xe::countof(system_constants));
