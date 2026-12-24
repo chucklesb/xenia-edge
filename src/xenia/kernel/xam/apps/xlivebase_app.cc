@@ -671,7 +671,7 @@ void XLiveBaseApp::ReportNewerLiveFiles(uint32_t title_id) {
                    "off network_ignore_xstorage_version.");
   ShowLiveToast(kernel_state_,
                 skipped ? "Online files skipped, they need a newer title update"
-                        : "Online files need a newer title update, may crash");
+                        : "Online files are from a newer version, may crash");
 }
 
 bool XLiveBaseApp::SkipsLiveFile(std::string_view server_path,
@@ -918,7 +918,7 @@ X_HRESULT XLiveBaseApp::XOnlineQuerySearch(uint32_t task_ptr) {
     return X_E_INVALIDARG;
   }
   std::vector<uint32_t> servers;
-  for (const ListedTitleServer& server : ListTitleServers()) {
+  for (const ListedTitleServer& server : ListTitleServers(kernel_state_)) {
     servers.push_back(server.address);
   }
   if (!net::title_servers::WriteQueryResults(

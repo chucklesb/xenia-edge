@@ -406,6 +406,8 @@ class SpirvShaderTranslator : public ShaderTranslator {
   // zero for the others, as 32-bit specialization constants with the index of
   // the dword here as the ID. They replace the system constants if enabled is
   // set, which lets the host compiler drop the paths the textures don't need.
+  // Part of the Vulkan pipeline storage, so update
+  // VulkanPipelineCache::PipelineDescription::kVersion if anything is changed.
   struct TextureStateSpecialization {
     uint32_t texture_swizzled_signs[8];
     uint32_t texture_integer_scale_bits[32];
@@ -1218,9 +1220,11 @@ class SpirvShaderTranslator : public ShaderTranslator {
   // guest pixel center, rather than at the host pixel.
   bool IsGuestPixelCenterVertexFetchNeeded() const;
 
-  // Axes (bit 0 for X, bit 1 for Y) along which all fetches of the texture in
-  // the shader have the same nonzero offset.
-  uint32_t GetSharedTextureOffsetAxes(uint32_t fetch_constant_index) const;
+  // The part of the X and Y offsets of the fetches of the texture in the shader
+  // that moves the whole image, such as to line the texels up with the pixels,
+  // rather than spaces the samples of a filter.
+  std::array<float, 2> GetTextureAlignmentOffset(
+      uint32_t fetch_constant_index) const;
 
   // A device and cvar constant, not draw state.
   bool precise_interpolation_;
