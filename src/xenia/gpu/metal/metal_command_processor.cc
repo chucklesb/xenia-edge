@@ -3512,7 +3512,8 @@ bool MetalCommandProcessor::EncodeDraw(
           ? guest_spirv_shader_cache_->GetPixelShaderModification(
                 *metal_pixel_shader, interpolator_mask, ps_param_gen_pos,
                 normalized_depth_control, normalized_color_mask,
-                /*apply_polygon_offset_in_shader=*/false)
+                /*apply_polygon_offset_in_shader=*/false,
+                PipelineGeometryShader::kNone)
           : 0);
   SpirvShaderTranslator::Modification vertex_shader_modification(
       guest_spirv_shader_cache_->GetVertexShaderModification(
@@ -4801,6 +4802,9 @@ void MetalCommandProcessor::UpdateSpirvSystemConstantValues(
   }
   if (pa_cl_vte_cntl.vtx_w0_fmt) {
     flags |= SpirvShaderTranslator::kSysFlag_WNotReciprocal;
+  }
+  if (!pa_cl_vte_cntl.vport_x_scale_ena && !pa_cl_vte_cntl.vport_y_scale_ena) {
+    flags |= SpirvShaderTranslator::kSysFlag_PixelSpaceVertices;
   }
 
   // Primitive type.
