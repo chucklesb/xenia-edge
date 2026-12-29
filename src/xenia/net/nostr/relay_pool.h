@@ -40,12 +40,16 @@ class RelayPool {
     std::chrono::milliseconds idle_timeout{90000};
   };
 
-  // Both run on the pool's thread.
+  // All run on the pool's thread.
   struct Handlers {
     std::function<void(const Event& event)> event;
-    // |relay| has sent everything it stored that matches, or closed the
-    // subscription.
+    // |relay| sent |event|, whether others did too or not. It isn't
+    // verified, and this must not unsubscribe.
+    std::function<void(std::string_view relay, const Event& event)> sent;
+    // |relay| has sent everything it stored that matches.
     std::function<void(std::string_view relay)> end_of_stored;
+    // |relay| closed the subscription, maybe without sending anything.
+    std::function<void(std::string_view relay)> closed;
   };
 
   using SubscriptionId = uint64_t;
@@ -66,6 +70,9 @@ class RelayPool {
   void Flush(std::chrono::milliseconds timeout);
   // Relays with an open connection.
   size_t connected() const;
+  // Relays with an open connection and those that may get one soon, which
+  // leaves out the ones that the last attempt to connect to failed.
+  size_t reachable() const;
 
  private:
   class Relay;

@@ -1825,6 +1825,15 @@ bool SpirvShaderTranslator::IsPsParamGenPositionGuestPixel() const {
            0b0011) != 0);
 }
 
+bool SpirvShaderTranslator::IsPsParamGenPositionDitheringDisabled() const {
+  uint32_t param_gen_interpolator = GetPsParamGenInterpolator();
+  return param_gen_interpolator != UINT32_MAX && !IsMemoryExportUsed() &&
+         (GetCurrentDrawResolutionScaleX() > 1 ||
+          GetCurrentDrawResolutionScaleY() > 1) &&
+         current_shader().IsEntryXYOnlyDitheringDependentFetches(
+             param_gen_interpolator);
+}
+
 void SpirvShaderTranslator::EnsureBuildPointAvailable() {
   if (!builder_->getBuildPoint()->isTerminated()) {
     return;
@@ -3552,8 +3561,8 @@ void SpirvShaderTranslator::StartFragmentShaderBeforeMain() {
                               int(input_location));
       builder_->addDecoration(interpolator_per_vertex,
                               spv::DecorationPerVertexKHR);
-      // Centroid can't be decorated here, the barycentrics are clamped to the
-      // triangle in main instead.
+      // Centroid can't be decorated here, the barycentrics are evaluated at the
+      // centroid in main instead.
       main_interface_.push_back(interpolator_per_vertex);
       ++input_location;
     }
@@ -3648,13 +3657,13 @@ void SpirvShaderTranslator::StartFragmentShaderBeforeMain() {
   // alpha-to-coverage can actually run (no early fragment tests).
   // Float24 in-PS conversion of the rasterizer's depth: reads gl_FragCoord.z
   // - and must do so per-sample for MSAA antialiasing of intersections.
-  bool need_frag_coord = param_gen_needed || IsSampleRate() ||
-                         DSV_IsApplyingPolygonOffset() ||
-                         IsGuestPixelCenterFetchNeeded() ||
-                         IsGuestPixelCenterVertexFetchNeeded() ||
-                         (!is_depth_only_fragment_shader_ &&
-                          current_shader().writes_color_target(0) &&
-                          !IsExecutionModeEarlyFragmentTests());
+  bool need_frag_coord =
+      param_gen_needed || IsSampleRate() || DSV_IsApplyingPolygonOffset() ||
+      IsGuestPixelCenterFetchNeeded() ||
+      IsGuestPixelCenterVertexFetchNeeded() || IsTiledNoiseFetchPossible() ||
+      (!is_depth_only_fragment_shader_ &&
+       current_shader().writes_color_target(0) &&
+       !IsExecutionModeEarlyFragmentTests());
   if (need_frag_coord) {
     input_fragment_coordinates_ = builder_->createVariable(
         spv::NoPrecision, spv::StorageClassInput, type_float4_, "gl_FragCoord");
@@ -3988,45 +3997,25 @@ void SpirvShaderTranslator::StartFragmentShaderInMain() {
     bary_z_vec4 =
         builder_->createCompositeConstruct(type_float4_, id_vector_temp_util_);
 
-    // A shader can only have one barycentric input, at the center here, so
-    // centroid interpolators clamp the weights to the triangle rather than
-    // extrapolate past its edges. Inside it, the weights are used as they are.
+    // A shader can only have one barycentric input, at the center here, so the
+    // weights of centroid interpolators are evaluated at the centroid instead.
     if (shader_modification.pixel.interpolators_centroid & interpolator_mask) {
-      std::array<spv::Id, 3> bary;
-      std::array<spv::Id, 3> bary_clamped;
-      spv::Id bary_outside = spv::NoResult;
-      for (uint32_t i = 0; i < 3; ++i) {
-        bary[i] = builder_->createCompositeExtract(barycentric_coords,
-                                                   type_float_, i);
-        bary_clamped[i] = builder_->createBinBuiltinCall(
-            type_float_, ext_inst_glsl_std_450_, GLSLstd450FMax, bary[i],
-            const_float_0_);
-        spv::Id bary_negative = builder_->createBinOp(
-            spv::OpFOrdLessThan, type_bool_, bary[i], const_float_0_);
-        bary_outside = bary_outside != spv::NoResult
-                           ? builder_->createBinOp(spv::OpLogicalOr, type_bool_,
-                                                   bary_outside, bary_negative)
-                           : bary_negative;
-      }
-      spv::Id bary_clamped_sum = builder_->createBinOp(
-          spv::OpFAdd, type_float_,
-          builder_->createBinOp(spv::OpFAdd, type_float_, bary_clamped[0],
-                                bary_clamped[1]),
-          bary_clamped[2]);
-      std::array<spv::Id, 2> bary_centroid_vec4;
-      for (uint32_t i = 0; i < 2; ++i) {
-        id_vector_temp_util_.clear();
-        id_vector_temp_util_.resize(
-            4, builder_->createTriOp(
-                   spv::OpSelect, type_float_, bary_outside,
-                   builder_->createBinOp(spv::OpFDiv, type_float_,
-                                         bary_clamped[1 + i], bary_clamped_sum),
-                   bary[1 + i]));
-        bary_centroid_vec4[i] = builder_->createCompositeConstruct(
-            type_float4_, id_vector_temp_util_);
-      }
-      bary_centroid_y_vec4 = bary_centroid_vec4[0];
-      bary_centroid_z_vec4 = bary_centroid_vec4[1];
+      builder_->addCapability(spv::CapabilityInterpolationFunction);
+      spv::Id barycentric_coords_centroid = builder_->createUnaryBuiltinCall(
+          type_float3_, ext_inst_glsl_std_450_, GLSLstd450InterpolateAtCentroid,
+          input_barycentric_coord_);
+      id_vector_temp_util_.clear();
+      id_vector_temp_util_.resize(
+          4, builder_->createCompositeExtract(barycentric_coords_centroid,
+                                              type_float_, 1));
+      bary_centroid_y_vec4 = builder_->createCompositeConstruct(
+          type_float4_, id_vector_temp_util_);
+      id_vector_temp_util_.clear();
+      id_vector_temp_util_.resize(
+          4, builder_->createCompositeExtract(barycentric_coords_centroid,
+                                              type_float_, 2));
+      bary_centroid_z_vec4 = builder_->createCompositeConstruct(
+          type_float4_, id_vector_temp_util_);
     }
   }
 
@@ -4328,7 +4317,11 @@ void SpirvShaderTranslator::StartFragmentShaderInMain() {
     // pixel's place within the guest pixel.
     assert_true(input_fragment_coordinates_ != spv::NoResult);
     bool param_gen_guest_pixel = IsPsParamGenPositionGuestPixel();
+    bool param_gen_dithering_disabled = IsPsParamGenPositionDitheringDisabled();
     auto param_gen_position = [&](int component, uint32_t scale) {
+      if (param_gen_dithering_disabled) {
+        return const_float_0_;
+      }
       id_vector_temp_.clear();
       id_vector_temp_.push_back(builder_->makeIntConstant(component));
       spv::Id position = builder_->createLoad(

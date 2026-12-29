@@ -10,8 +10,10 @@
 #ifndef XENIA_NET_NOSTR_TESTING_FAKE_RELAY_H_
 #define XENIA_NET_NOSTR_TESTING_FAKE_RELAY_H_
 
+#include <algorithm>
 #include <array>
 #include <chrono>
+#include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -67,8 +69,9 @@ inline std::string ServerFrame(uint8_t opcode, std::string_view payload) {
 // tested.
 class FakeRelay {
  public:
-  explicit FakeRelay(bool answering = true)
-      : acceptor_(io_, {asio::ip::address_v4::loopback(), 0}),
+  // On any free port when |port| is 0.
+  explicit FakeRelay(bool answering = true, uint16_t port = 0)
+      : acceptor_(io_, {asio::ip::address_v4::loopback(), port}),
         answering_(answering) {
     AcceptNext();
     thread_ = std::thread([this] { io_.run(); });
@@ -86,10 +89,8 @@ class FakeRelay {
     thread_.join();
   }
 
-  std::string url() const {
-    return "ws://127.0.0.1:" +
-           std::to_string(acceptor_.local_endpoint().port());
-  }
+  uint16_t port() const { return acceptor_.local_endpoint().port(); }
+  std::string url() const { return "ws://127.0.0.1:" + std::to_string(port()); }
 
   // Answers the upgrades that have been waiting.
   void Answer() {
@@ -135,6 +136,13 @@ class FakeRelay {
   void AddStored(const std::string& event_json) {
     std::lock_guard lock(mutex_);
     stored_.push_back({{}, event_json});
+  }
+
+  // Sends new subscriptions only the newest |size| of what it holds up to their
+  // first filter's until.
+  void Page(size_t size) {
+    std::lock_guard lock(mutex_);
+    page_ = size;
   }
 
   void DropConnections() {
@@ -204,6 +212,8 @@ class FakeRelay {
     bool upgraded = false;
     std::vector<std::string> subscriptions;
     std::array<char, 4096> buffer;
+    // What's being written and what waits for that.
+    std::deque<std::string> out;
   };
   using ConnectionPtr = std::shared_ptr<Connection>;
 
@@ -325,6 +335,9 @@ class FakeRelay {
         for (const auto& [address, json] : stored_) {
           stored.push_back(json);
         }
+        if (page_) {
+          KeepPage(stored, message);
+        }
       }
       if (!refusal_.empty()) {
         Send(connection,
@@ -391,6 +404,29 @@ class FakeRelay {
     }
   }
 
+  // Under the lock.
+  void KeepPage(std::vector<std::string>& stored,
+                const rapidjson::Document& request) const {
+    std::vector<std::pair<int64_t, std::string>> dated;
+    for (std::string& json : stored) {
+      rapidjson::Document event;
+      event.Parse(json.c_str());
+      const int64_t created_at = event["created_at"].GetInt64();
+      if (request.Size() < 3 || !request[2].HasMember("until") ||
+          created_at <= request[2]["until"].GetInt64()) {
+        dated.push_back({created_at, std::move(json)});
+      }
+    }
+    std::stable_sort(
+        dated.begin(), dated.end(),
+        [](const auto& a, const auto& b) { return a.first > b.first; });
+    dated.resize(std::min(dated.size(), page_));
+    stored.clear();
+    for (auto& [created_at, json] : dated) {
+      stored.push_back(std::move(json));
+    }
+  }
+
   // Under the lock. An addressable event replaces the one with the same kind,
   // author and d tag, which here always is older.
   void Keep(const Event& event, const std::string& json) {
@@ -417,9 +453,21 @@ class FakeRelay {
     if (muted_) {
       return;
     }
-    auto buffer = std::make_shared<std::string>(std::move(bytes));
-    asio::async_write(connection->socket, asio::buffer(*buffer),
-                      [buffer](const asio::error_code&, size_t) {});
+    connection->out.push_back(std::move(bytes));
+    if (connection->out.size() == 1) {
+      WriteNext(connection);
+    }
+  }
+
+  void WriteNext(const ConnectionPtr& connection) {
+    asio::async_write(
+        connection->socket, asio::buffer(connection->out.front()),
+        [this, connection](const asio::error_code& error, size_t) {
+          connection->out.pop_front();
+          if (!error && !connection->out.empty()) {
+            WriteNext(connection);
+          }
+        });
   }
 
   asio::io_context io_;
@@ -435,6 +483,8 @@ class FakeRelay {
   std::mutex mutex_;
   std::map<uint32_t, std::string> rejected_;
   bool storing_ = false;
+  // Unlimited when 0.
+  size_t page_ = 0;
   // Each event's JSON, by its address when it's addressable.
   std::vector<std::pair<std::string, std::string>> stored_;
   std::vector<std::string> requests_;

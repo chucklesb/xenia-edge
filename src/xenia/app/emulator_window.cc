@@ -1162,6 +1162,13 @@ void EmulatorWindow::OnEmulatorInitialized() {
         if (!package.empty()) {
           args.push_back("--launch_package=" + package);
         }
+        // The exit may skip sending the last scores, and the new process loads
+        // those kept.
+        auto* kernel_state = emulator_->kernel_state();
+        using kernel::xam::XamModule;
+        if (auto xam = kernel_state->GetKernelModule<XamModule>("xam.xex")) {
+          xam->FinishLeaderboards();
+        }
         if (!SpawnEmulatorProcess(args, host_path)) {
           return;
         }
@@ -2606,8 +2613,7 @@ void EmulatorWindow::ShowNetworkNotice() {
     return;
   }
   auto* wx_window = dynamic_cast<ui::WxWindow*>(window_.get());
-  wxRichMessageDialog notice(
-      wx_window ? wx_window->frame() : nullptr,
+  wxString text =
       _("In order to support online multiplayer features, Xenia Edge connects "
         "to several public servers on the internet. These are called Nostr "
         "relays and are used to facilitate matchmaking to find other players "
@@ -2617,10 +2623,16 @@ void EmulatorWindow::ShowNetworkNotice() {
         "As can the players with whom you establish an online session, as Live "
         "connections are P2P. Simply checking how many players are online does "
         "not connect to other players.\n\n"
+        "Scores from games with Live leaderboards are posted to the relays "
+        "along with your gamertag, where anyone can see them.\n\n"
         "To play only on your local network and not connect to the public "
         "servers, turn on network_live_local_only. To turn off networking "
-        "entirely set network_transport = \"off\"."),
-      _("Network Usage"), wxOK | wxICON_INFORMATION);
+        "entirely set network_transport = \"off\".");
+  // The message dialog leaves out empty lines.
+  text.Replace("\n\n", "\n \n");
+  wxRichMessageDialog notice(wx_window ? wx_window->frame() : nullptr,
+                             ui::WithLineBreaks(text), _("Network Usage"),
+                             wxOK | wxICON_INFORMATION);
   notice.ShowCheckBox(_("Don't show this again"));
   notice.ShowModal();
   network_notice_ = NetworkNotice::kDone;
