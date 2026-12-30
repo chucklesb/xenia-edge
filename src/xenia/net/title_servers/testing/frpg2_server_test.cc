@@ -27,6 +27,7 @@
 #include "xenia/net/title_servers/protobuf.h"
 
 #include "third_party/catch/include/catch.hpp"
+#include "third_party/zlib-ng/zlib-ng.h"
 
 namespace xe::net::title_servers::test {
 namespace {
@@ -127,9 +128,21 @@ Bytes Request(uint32_t type, uint8_t index, const Bytes& body) {
 
 // The body of the reply |packet| carries.
 Bytes ReplyBody(const Bytes& packet) {
-  REQUIRE(packet.size() >= 7 + 12 + 12 + 16);
+  REQUIRE(packet.size() > 7 + 12 + 4);
   CHECK(packet[5] == 0x34);
-  return Bytes(packet.begin() + 7 + 12 + 12 + 16, packet.end());
+  Bytes message(packet.begin() + 7 + 12, packet.end());
+  // Whether it's compressed, its unpacked size first.
+  if (packet[7 + 2]) {
+    size_t size = size_t(message[0]) << 24 | size_t(message[1]) << 16 |
+                  size_t(message[2]) << 8 | message[3];
+    Bytes unpacked(size);
+    REQUIRE(zng_uncompress(unpacked.data(), &size, message.data() + 4,
+                           message.size() - 4) == Z_OK);
+    REQUIRE(size == unpacked.size());
+    message = std::move(unpacked);
+  }
+  REQUIRE(message.size() >= 12 + 16);
+  return Bytes(message.begin() + 12 + 16, message.end());
 }
 
 Bytes SignInBlock(std::string_view xuid = kXuid) {
@@ -2292,10 +2305,7 @@ TEST_CASE("Frpg2 server ranks characters by what they offered",
   uint64_t total = 0;
   for (const nostr::Event& event : relay.events()) {
     if (event.kind == kRecordKind) {
-      total = 0;
-      for (size_t at = 16; at + 16 <= event.content.size(); at += 32) {
-        total += std::stoull(event.content.substr(at, 16), nullptr, 16);
-      }
+      total = std::stoull(event.content);
     }
   }
   CHECK(total == 5);
