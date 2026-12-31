@@ -20,7 +20,7 @@
 #include "xenia/app/game_library.h"
 #include "xenia/emulator.h"
 #include "xenia/gpu/command_processor.h"
-#include "xenia/kernel/voice_devices.h"
+#include "xenia/kernel/host_devices.h"
 #include "xenia/kernel/xam/indie_game.h"
 #include "xenia/ui/imgui_audio_dialog.h"
 #include "xenia/ui/imgui_confirm_dialog.h"
@@ -299,7 +299,6 @@ class EmulatorWindow {
   void ToggleContextMenu(bool use_cursor_position = true);
   // A Guide menu, which ToggleContextMenu closes while it's open.
   ui::ImGuiContextMenu* CreateGuideMenu();
-  void ShowCompatibility();
   void ShowLiveSessions();
   void ShowFAQ();
   void ShowBuildCommit();
@@ -374,7 +373,10 @@ class EmulatorWindow {
   ui::MenuItem* file_stop_menu_item_ = nullptr;
   ui::MenuItem* profile_menu_ = nullptr;
   ui::MenuItem* controllers_menu_ = nullptr;
-  ui::MenuItem* voice_menu_ = nullptr;
+  ui::MenuItem* devices_menu_ = nullptr;
+  // What the Devices menu lists.
+  std::vector<std::vector<kernel::HostDeviceChoice>> devices_menu_choices_;
+  uint32_t devices_menu_volume_ = 0;
   ui::MenuItem* config_menu_ = nullptr;
   ui::MenuItem* tools_menu_ = nullptr;
   ui::MenuItem* audio_menu_ = nullptr;
@@ -396,20 +398,20 @@ class EmulatorWindow {
   // Sync the toolbar's audio icon (bucket) and slider value from cvars::volume.
   void RefreshAudioIcon();
   void ToggleMute();
-  // Syncs the toolbar's microphone icon and tooltip with the USB microphone
-  // selected and whether it's connected.
-  void RefreshMicrophoneIcon();
-  void ShowMicrophonePopupMenu();
-  // Rebuilds the Voice menu and syncs the toolbar's microphone icon.
-  void RefreshVoiceMenu();
+  // Syncs the toolbar's microphone and camera icons and tooltips with the
+  // devices selected and whether they're connected.
+  void RefreshHostDeviceIcons();
+  void ShowHostDevicePopupMenu(int tool_id, kernel::HostDevice device);
+  // Rebuilds the Devices menu if what it lists changed, and syncs the toolbar's
+  // host device icons.
+  void RefreshDevicesMenu();
   // Lists the host devices to select for |device|.
-  void PopulateVoiceDeviceMenu(ui::MenuItem* parent,
-                               kernel::VoiceDevice device);
+  void PopulateHostDeviceMenu(ui::MenuItem* parent, kernel::HostDevice device);
   // The Guide menu's voice chat menu, and the list of host devices it opens.
   void ShowVoiceChatMenu();
-  void ShowVoiceChatDeviceMenu(kernel::VoiceDevice device);
+  void ShowVoiceChatDeviceMenu(kernel::HostDevice device);
   // An empty name selects none.
-  void SelectVoiceDevice(kernel::VoiceDevice device, const std::string& name);
+  void SelectHostDevice(kernel::HostDevice device, const std::string& name);
   void SelectHeadsetVolume(uint32_t percent);
   void ShowProfilePopupMenu();
   // Show or hide the icon toolbar pane and persist the preference.

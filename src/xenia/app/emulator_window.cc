@@ -10,7 +10,6 @@
 #include "xenia/app/emulator_window.h"
 
 #include "xenia/app/discord/discord_presence.h"
-#include "xenia/app/game_compat_db.h"
 #include "xenia/app/game_title_db.h"
 #include "xenia/app/title_update_check.h"
 #include "xenia/ui/advanced_settings_dialog_wx.h"
@@ -212,6 +211,10 @@ DECLARE_string(network_transport);
 DECLARE_bool(network_live_local_only);
 DECLARE_string(network_nostr_relays);
 
+DECLARE_string(camera);
+DECLARE_string(headset_microphone);
+DECLARE_string(microphone);
+
 DEFINE_transient_bool(return_to_ui, false,
                       "Return to UI process when game exits. Set automatically "
                       "when launching from UI.",
@@ -361,6 +364,8 @@ struct WxToolbarState {
   wxBitmapBundle audio_full_bundle;
   wxBitmapBundle microphone_bundle;
   wxBitmapBundle microphone_off_bundle;
+  wxBitmapBundle camera_bundle;
+  wxBitmapBundle camera_off_bundle;
   wxStaticBitmap* audio_icon = nullptr;
   wxSlider* audio_slider = nullptr;
   // Per-subtype controller icons; picked by RefreshControllerToolbar.
@@ -384,7 +389,8 @@ bool IsLaunchOnlyArg(std::string_view arg) {
   for (const std::string_view name :
        {"--target=", "--launch_module=", "--launch_flags=", "--launch_data=",
         "--launch_xbox_disc=", "--launch_package=", "--launch_back_uri=",
-        "--slot_bindings_passthrough=", "--boot_animation="}) {
+        "--slot_bindings_passthrough=", "--boot_animation=", "--microphone=",
+        "--headset_microphone=", "--camera="}) {
     if (xe::utf8::starts_with(arg, name)) {
       return true;
     }
@@ -468,6 +474,7 @@ constexpr int kToolIdOpenBack = 11000;
 constexpr int kToolIdSettings = 11001;
 constexpr int kToolIdProfile = 11002;
 constexpr int kToolIdMicrophone = 11003;
+constexpr int kToolIdCamera = 11004;
 // Controller tools occupy 11010..11013 (one per guest slot).
 constexpr int kToolIdControllerBase = 11010;
 constexpr int kToolbarIconSize = 32;
@@ -531,16 +538,30 @@ wxString SlotDeviceNames(
   return names;
 }
 
+wxString HostDeviceName(const kernel::HostDeviceChoice& choice) {
+  return choice.name == kernel::kDefaultHostDevice
+             ? _("Default")
+             : wxString::FromUTF8(choice.name);
+}
+
 // What's selected for |device| and whether it's connected.
-wxString VoiceDeviceLabel(kernel::VoiceDevice device,
-                          const kernel::VoiceDeviceChoice& selected) {
-  const wxString name = wxString::FromUTF8(selected.name);
-  if (device == kernel::VoiceDevice::kHeadsetOutput) {
+wxString HostDeviceLabel(kernel::HostDevice device,
+                         const kernel::HostDeviceChoice& selected) {
+  const wxString name = HostDeviceName(selected);
+  if (device == kernel::HostDevice::kHeadsetOutput) {
     if (name.empty()) {
       return _("Output: None");
     }
     return wxString::Format(
         selected.connected ? _("Output: %s") : _("Output: %s (not connected)"),
+        name);
+  }
+  if (device == kernel::HostDevice::kCamera) {
+    if (name.empty()) {
+      return _("Camera: None");
+    }
+    return wxString::Format(
+        selected.connected ? _("Camera: %s") : _("Camera: %s (not connected)"),
         name);
   }
   if (name.empty()) {
@@ -553,9 +574,12 @@ wxString VoiceDeviceLabel(kernel::VoiceDevice device,
 }
 
 // The Guide menu's name for |choice|.
-std::string GuideVoiceDeviceName(const kernel::VoiceDeviceChoice& choice) {
+std::string GuideHostDeviceName(const kernel::HostDeviceChoice& choice) {
   if (choice.name.empty()) {
     return "None";
+  }
+  if (choice.name == kernel::kDefaultHostDevice) {
+    return "Default";
   }
   return choice.connected ? choice.name : choice.name + " (not connected)";
 }
@@ -651,7 +675,7 @@ bool IsNewerRelease(const std::optional<AppRelease>& release) {
 #endif
 }  // namespace
 
-using xe::kernel::VoiceDevice;
+using xe::kernel::HostDevice;
 using xe::ui::FileDropEvent;
 using xe::ui::KeyEvent;
 using xe::ui::MenuItem;
@@ -1025,11 +1049,11 @@ void EmulatorWindow::OnEmulatorInitialized() {
   emulator_->on_gamer_picture_changed.AddListener([this]() {
     app_context_.CallInUIThreadDeferred([this]() { RefreshProfileIcon(); });
   });
-  emulator_->on_voice_devices_changed.AddListener(
+  emulator_->on_host_devices_changed.AddListener(
       [this, &app_context = app_context_, alive = library_fill_alive_]() {
         app_context.CallInUIThreadDeferred([this, alive]() {
           if (alive->load(std::memory_order_relaxed)) {
-            RefreshVoiceMenu();
+            RefreshDevicesMenu();
           }
         });
       });
@@ -1066,7 +1090,7 @@ void EmulatorWindow::OnEmulatorInitialized() {
   window_->SetMainMenuEnabled(true);
   RefreshProfileMenu();
   RefreshControllersMenu();
-  RefreshVoiceMenu();
+  RefreshDevicesMenu();
   // Live-refresh the Controllers menu on hotplug / auto-bind / detach.
   // Deferred — BindSlot fires this with input_system->lock_ held, and the
   // refresh path needs that lock to enumerate. CallInUIThread would run the
@@ -1394,10 +1418,22 @@ bool EmulatorWindow::Initialize() {
     controllers_menu_ = controllers_menu.get();
     main_menu->AddChild(std::move(controllers_menu));
 
-    // Voice menu, filled in once the emulator is initialized.
-    auto voice_menu = WxMenuItem::Create(MenuItem::Type::kPopup, _("Voic&e"));
-    voice_menu_ = voice_menu.get();
-    main_menu->AddChild(std::move(voice_menu));
+    // Devices menu, filled in once the emulator is initialized.
+    auto devices_menu =
+        WxMenuItem::Create(MenuItem::Type::kPopup, _("&Devices"));
+    devices_menu_ = devices_menu.get();
+    wxMenu* devices_wx_menu =
+        static_cast<WxMenuItem*>(devices_menu_)->GetMenu();
+    devices_wx_menu->Bind(
+        wxEVT_MENU_OPEN, [this, devices_wx_menu](wxMenuEvent& event) {
+          event.Skip();
+          // Submenus pass their events on to this menu.
+          if (event.GetMenu() == devices_wx_menu && emulator_initialized_) {
+            emulator_->host_devices()->RescanCameras();
+            RefreshDevicesMenu();
+          }
+        });
+    main_menu->AddChild(std::move(devices_menu));
 
     // Tools menu.
     auto tools_menu = WxMenuItem::Create(MenuItem::Type::kPopup, _("&Tools"));
@@ -1433,9 +1469,6 @@ bool EmulatorWindow::Initialize() {
           WxMenuItem::Create(MenuItem::Type::kString, _("FA&Q..."),
                              std::bind(&EmulatorWindow::ShowFAQ, this)));
       help_menu->AddChild(WxMenuItem::Create(MenuItem::Type::kSeparator));
-      help_menu->AddChild(WxMenuItem::Create(
-          MenuItem::Type::kString, _("Game &compatibility..."),
-          std::bind(&EmulatorWindow::ShowCompatibility, this)));
       help_menu->AddChild(WxMenuItem::Create(
           MenuItem::Type::kString, _("&Live sessions..."),
           std::bind(&EmulatorWindow::ShowLiveSessions, this)));
@@ -1565,6 +1598,14 @@ bool EmulatorWindow::Initialize() {
       toolbar->AddTool(kToolIdMicrophone, _("Microphone"),
                        wx_toolbar_state_->microphone_off_bundle,
                        _("Microphone"));
+      wx_toolbar_state_->camera_bundle =
+          load_bundle(ui::embedded_icons::webcam_96_png_data,
+                      ui::embedded_icons::webcam_96_png_size);
+      wx_toolbar_state_->camera_off_bundle =
+          load_bundle(ui::embedded_icons::webcam_off_96_png_data,
+                      ui::embedded_icons::webcam_off_96_png_size);
+      toolbar->AddTool(kToolIdCamera, _("Camera"),
+                       wx_toolbar_state_->camera_off_bundle, _("Camera"));
       wx_toolbar_state_->controller_gamepad_bundle =
           load_bundle(ui::embedded_icons::icons8_game_controller_96_png_data,
                       ui::embedded_icons::icons8_game_controller_96_png_size);
@@ -1667,13 +1708,22 @@ bool EmulatorWindow::Initialize() {
       wx_toolbar_state_->audio_slider->Bind(wxEVT_SCROLL_THUMBRELEASE,
                                             save_volume);
       wx_toolbar_state_->audio_slider->Bind(wxEVT_SCROLL_CHANGED, save_volume);
-      frame->Bind(
-          wxEVT_TOOL, [this](wxCommandEvent&) { ShowMicrophonePopupMenu(); },
-          kToolIdMicrophone);
-      toolbar->Bind(
-          wxEVT_AUITOOLBAR_RIGHT_CLICK,
-          [this](wxAuiToolBarEvent&) { ShowMicrophonePopupMenu(); },
-          kToolIdMicrophone);
+      for (const auto& [tool_id, device] :
+           {std::pair(kToolIdMicrophone, HostDevice::kUsbMicrophone),
+            std::pair(kToolIdCamera, HostDevice::kCamera)}) {
+        frame->Bind(
+            wxEVT_TOOL,
+            [this, tool_id, device](wxCommandEvent&) {
+              ShowHostDevicePopupMenu(tool_id, device);
+            },
+            tool_id);
+        toolbar->Bind(
+            wxEVT_AUITOOLBAR_RIGHT_CLICK,
+            [this, tool_id, device](wxAuiToolBarEvent&) {
+              ShowHostDevicePopupMenu(tool_id, device);
+            },
+            tool_id);
+      }
       frame->Bind(
           wxEVT_TOOL, [this](wxCommandEvent&) { ShowProfilePopupMenu(); },
           kToolIdProfile);
@@ -2616,9 +2666,9 @@ void EmulatorWindow::UpdateSessionCounts(bool library_shown) {
       std::move(config), [this, alive = library_fill_alive_,
                           generation = session_counts_generation_](
                              const net::SessionCounts::Counts& counts) {
-        std::map<uint32_t, OnlineCount> online;
+        std::map<uint32_t, uint32_t> online;
         for (const auto& [title_id, title] : counts) {
-          online[title_id] = {title.sessions, title.players};
+          online[title_id] = title.players;
         }
         app_context_.CallInUIThread([this, alive, generation,
                                      online = std::move(online)]() mutable {
@@ -2628,7 +2678,7 @@ void EmulatorWindow::UpdateSessionCounts(bool library_shown) {
           }
         });
       });
-  game_list_panel_->SetOnline(std::map<uint32_t, OnlineCount>());
+  game_list_panel_->SetOnline(std::map<uint32_t, uint32_t>());
 }
 
 void EmulatorWindow::ShowNetworkNotice() {
@@ -2746,7 +2796,7 @@ void EmulatorWindow::ApplyContentVisibility() {
     RefreshAudioIcon();
     RefreshControllersMenu();
     // The title's config can select other devices.
-    RefreshVoiceMenu();
+    RefreshDevicesMenu();
     tb->Refresh();
   }
 
@@ -3899,7 +3949,7 @@ void EmulatorWindow::OpenConfigDialog(const std::string& category) {
   }
   dlg.ShowModal();
   RefreshControllersMenu();
-  RefreshVoiceMenu();
+  RefreshDevicesMenu();
 }
 
 void EmulatorWindow::ToggleAudioDialog() {
@@ -3915,7 +3965,7 @@ void EmulatorWindow::ToggleAudioDialog() {
     audio_dialog_ = nullptr;
     RefreshAudioIcon();
     if (alive->load(std::memory_order_relaxed)) {
-      RefreshVoiceMenu();
+      RefreshDevicesMenu();
     }
   });
   // The dialog draws on the UI thread, so refresh the icon directly (live).
@@ -3990,47 +4040,54 @@ void EmulatorWindow::RefreshAudioIcon() {
   }
 }
 
-void EmulatorWindow::RefreshMicrophoneIcon() {
+void EmulatorWindow::RefreshHostDeviceIcons() {
   if (!emulator_initialized_ || !wx_toolbar_state_ ||
       !wx_toolbar_state_->toolbar) {
     return;
   }
-  const auto selected =
-      emulator_->voice_devices()->GetSelected(VoiceDevice::kUsbMicrophone);
   auto* tb = wx_toolbar_state_->toolbar;
-  tb->SetToolBitmap(kToolIdMicrophone,
-                    selected.connected
-                        ? wx_toolbar_state_->microphone_bundle
-                        : wx_toolbar_state_->microphone_off_bundle);
-  tb->SetToolShortHelp(kToolIdMicrophone,
-                       VoiceDeviceLabel(VoiceDevice::kUsbMicrophone, selected));
+  const auto refresh = [this, tb](int tool_id, HostDevice device,
+                                  const wxBitmapBundle& bundle,
+                                  const wxBitmapBundle& off_bundle) {
+    const auto selected = emulator_->host_devices()->GetSelected(device);
+    tb->SetToolBitmap(tool_id, selected.connected ? bundle : off_bundle);
+    tb->SetToolShortHelp(tool_id, HostDeviceLabel(device, selected));
+  };
+  refresh(kToolIdMicrophone, HostDevice::kUsbMicrophone,
+          wx_toolbar_state_->microphone_bundle,
+          wx_toolbar_state_->microphone_off_bundle);
+  refresh(kToolIdCamera, HostDevice::kCamera, wx_toolbar_state_->camera_bundle,
+          wx_toolbar_state_->camera_off_bundle);
   tb->Refresh();
 }
 
-void EmulatorWindow::ShowMicrophonePopupMenu() {
+void EmulatorWindow::ShowHostDevicePopupMenu(int tool_id, HostDevice device) {
   if (!emulator_initialized_ || !wx_toolbar_state_ ||
       !wx_toolbar_state_->toolbar) {
     return;
   }
+  if (device == HostDevice::kCamera) {
+    emulator_->host_devices()->RescanCameras();
+  }
   // Detached menu like ShowControllersPopupMenu.
   auto popup = ui::MenuItem::Create(ui::MenuItem::Type::kPopup, "");
-  PopulateVoiceDeviceMenu(popup.get(), VoiceDevice::kUsbMicrophone);
+  PopulateHostDeviceMenu(popup.get(), device);
   auto* wx_popup = dynamic_cast<ui::WxMenuItem*>(popup.get());
   auto* menu = wx_popup ? wx_popup->GetMenu() : nullptr;
   if (!menu) {
     return;
   }
   auto* tb = wx_toolbar_state_->toolbar;
-  auto rect = tb->GetToolRect(kToolIdMicrophone);
+  auto rect = tb->GetToolRect(tool_id);
   tb->PopupMenu(menu, rect.GetLeft(), rect.GetBottom());
 }
 
-void EmulatorWindow::PopulateVoiceDeviceMenu(ui::MenuItem* parent,
-                                             VoiceDevice device) {
-  for (const auto& choice : emulator_->voice_devices()->GetChoices(device)) {
+void EmulatorWindow::PopulateHostDeviceMenu(ui::MenuItem* parent,
+                                            HostDevice device) {
+  for (const auto& choice : emulator_->host_devices()->GetChoices(device)) {
     wxString label = _("None");
     if (!choice.name.empty()) {
-      label = wxControl::EscapeMnemonics(wxString::FromUTF8(choice.name));
+      label = wxControl::EscapeMnemonics(HostDeviceName(choice));
       if (!choice.connected) {
         label = wxString::Format(_("%s (not connected)"), label);
       }
@@ -4039,7 +4096,7 @@ void EmulatorWindow::PopulateVoiceDeviceMenu(ui::MenuItem* parent,
         ui::WxMenuItem::Create(ui::MenuItem::Type::kString,
                                choice.selected ? wxT("✓ ") + label : label, "",
                                [this, device, name = choice.name]() {
-                                 SelectVoiceDevice(device, name);
+                                 SelectHostDevice(device, name);
                                }));
   }
 }
@@ -4047,8 +4104,8 @@ void EmulatorWindow::PopulateVoiceDeviceMenu(ui::MenuItem* parent,
 std::vector<std::string> EmulatorWindow::GetSettingChoices(
     const std::string& name, const std::string& value) {
   std::vector<std::string> choices;
-  if (const auto device = kernel::FindVoiceDevice(name)) {
-    for (const auto& choice : emulator_->voice_devices()->GetChoices(
+  if (const auto device = kernel::FindHostDevice(name)) {
+    for (const auto& choice : emulator_->host_devices()->GetChoices(
              *device, ui::DisplayNameToCvarValue(name, value))) {
       choices.push_back(ui::CvarValueToDisplayName(name, choice.name));
     }
@@ -4069,27 +4126,39 @@ std::vector<std::string> EmulatorWindow::GetSettingChoices(
   return choices;
 }
 
-void EmulatorWindow::RefreshVoiceMenu() {
-  if (!emulator_initialized_ || !voice_menu_) {
+void EmulatorWindow::RefreshDevicesMenu() {
+  if (!emulator_initialized_ || !devices_menu_) {
     return;
   }
-  while (voice_menu_->child_count() > 0) {
-    voice_menu_->RemoveChild(voice_menu_->child(0));
+  RefreshHostDeviceIcons();
+  const uint32_t volume = std::min(cvars::headset_volume, 100u);
+  std::vector<std::vector<kernel::HostDeviceChoice>> choices;
+  for (const auto device :
+       {HostDevice::kHeadsetMicrophone, HostDevice::kHeadsetOutput,
+        HostDevice::kUsbMicrophone, HostDevice::kCamera}) {
+    choices.push_back(emulator_->host_devices()->GetChoices(device));
+  }
+  if (choices == devices_menu_choices_ && volume == devices_menu_volume_) {
+    return;
+  }
+  devices_menu_choices_ = std::move(choices);
+  devices_menu_volume_ = volume;
+  while (devices_menu_->child_count() > 0) {
+    devices_menu_->RemoveChild(devices_menu_->child(0));
   }
   auto headset_entry =
       ui::WxMenuItem::Create(ui::MenuItem::Type::kPopup, _("Headset"));
-  auto add_device_menu = [this](ui::MenuItem* parent, VoiceDevice device) {
+  auto add_device_menu = [this](ui::MenuItem* parent, HostDevice device) {
     auto entry = ui::WxMenuItem::Create(
         ui::MenuItem::Type::kPopup,
-        wxControl::EscapeMnemonics(VoiceDeviceLabel(
-            device, emulator_->voice_devices()->GetSelected(device))));
-    PopulateVoiceDeviceMenu(entry.get(), device);
+        wxControl::EscapeMnemonics(HostDeviceLabel(
+            device, emulator_->host_devices()->GetSelected(device))));
+    PopulateHostDeviceMenu(entry.get(), device);
     parent->AddChild(std::move(entry));
   };
-  add_device_menu(headset_entry.get(), VoiceDevice::kHeadsetMicrophone);
-  add_device_menu(headset_entry.get(), VoiceDevice::kHeadsetOutput);
+  add_device_menu(headset_entry.get(), HostDevice::kHeadsetMicrophone);
+  add_device_menu(headset_entry.get(), HostDevice::kHeadsetOutput);
 
-  const uint32_t volume = std::min(cvars::headset_volume, 100u);
   auto volume_entry = ui::WxMenuItem::Create(
       ui::MenuItem::Type::kPopup, wxString::Format(_("Volume: %u%%"), volume));
   for (uint32_t step = 0; step <= 10; ++step) {
@@ -4101,53 +4170,52 @@ void EmulatorWindow::RefreshVoiceMenu() {
         [this, percent]() { SelectHeadsetVolume(percent); }));
   }
   headset_entry->AddChild(std::move(volume_entry));
-  voice_menu_->AddChild(std::move(headset_entry));
+  devices_menu_->AddChild(std::move(headset_entry));
 
-  add_device_menu(voice_menu_, VoiceDevice::kUsbMicrophone);
+  add_device_menu(devices_menu_, HostDevice::kUsbMicrophone);
+  add_device_menu(devices_menu_, HostDevice::kCamera);
   window_->CompleteMainMenuItemsUpdate();
-  RefreshMicrophoneIcon();
 }
 
 void EmulatorWindow::ShowVoiceChatMenu() {
   auto* menu = CreateGuideMenu();
-  auto add_device = [this, menu](const std::string& label, VoiceDevice device) {
-    menu->AddAction(
-        label + GuideVoiceDeviceName(
-                    emulator_->voice_devices()->GetSelected(device)),
-        [this, device]() { ShowVoiceChatDeviceMenu(device); });
+  auto add_device = [this, menu](const std::string& label, HostDevice device) {
+    menu->AddAction(label + GuideHostDeviceName(
+                                emulator_->host_devices()->GetSelected(device)),
+                    [this, device]() { ShowVoiceChatDeviceMenu(device); });
   };
-  add_device("Microphone: ", VoiceDevice::kHeadsetMicrophone);
-  add_device("Output: ", VoiceDevice::kHeadsetOutput);
+  add_device("Microphone: ", HostDevice::kHeadsetMicrophone);
+  add_device("Output: ", HostDevice::kHeadsetOutput);
   menu->Show();
 }
 
-void EmulatorWindow::ShowVoiceChatDeviceMenu(VoiceDevice device) {
+void EmulatorWindow::ShowVoiceChatDeviceMenu(HostDevice device) {
   auto* menu = CreateGuideMenu();
-  for (const auto& choice : emulator_->voice_devices()->GetChoices(device)) {
-    const std::string label = GuideVoiceDeviceName(choice);
+  for (const auto& choice : emulator_->host_devices()->GetChoices(device)) {
+    const std::string label = GuideHostDeviceName(choice);
     // Back to the voice chat menu, to show what's selected now.
     menu->AddAction(choice.selected ? "✓ " + label : label,
                     [this, device, name = choice.name]() {
-                      SelectVoiceDevice(device, name);
+                      SelectHostDevice(device, name);
                       ShowVoiceChatMenu();
                     });
   }
   menu->Show();
 }
 
-void EmulatorWindow::SelectVoiceDevice(VoiceDevice device,
-                                       const std::string& name) {
-  emulator_->voice_devices()->Select(device, name);
+void EmulatorWindow::SelectHostDevice(HostDevice device,
+                                      const std::string& name) {
+  emulator_->host_devices()->Select(device, name);
   config::SaveConfig();
   // Deferred, since it destroys the menu item this is called from.
-  app_context_.CallInUIThreadDeferred([this]() { RefreshVoiceMenu(); });
+  app_context_.CallInUIThreadDeferred([this]() { RefreshDevicesMenu(); });
 }
 
 void EmulatorWindow::SelectHeadsetVolume(uint32_t percent) {
   apu::SetHeadsetVolumePersistent(percent);
   config::SaveConfig();
   // Deferred, since it destroys the menu item this is called from.
-  app_context_.CallInUIThreadDeferred([this]() { RefreshVoiceMenu(); });
+  app_context_.CallInUIThreadDeferred([this]() { RefreshDevicesMenu(); });
 }
 
 void EmulatorWindow::ToggleControllerVibration() {
@@ -4180,28 +4248,13 @@ void EmulatorWindow::ToggleControllerVibration() {
   }
 }
 
-void EmulatorWindow::ShowCompatibility() {
-  const std::string_view base_url =
-      "https://github.com/xenia-canary/game-compatibility/issues";
-  std::string url;
-  // Avoid searching for a title ID of "00000000".
-  uint32_t title_id = emulator_->title_id();
-  if (!title_id) {
-    url = base_url;
-  } else {
-    url = fmt::format("{}?q=is%3Aissue+is%3Aopen+{}", base_url,
-                      CompatSearchQuery(title_id));
-  }
-  LaunchWebBrowser(url);
-}
-
 // The Live sessions hosted over the internet now, by title.
 void EmulatorWindow::ShowLiveSessions() {
   LaunchWebBrowser("https://has207.github.io/xenia-edge/sessions/");
 }
 
 void EmulatorWindow::ShowFAQ() {
-  LaunchWebBrowser("https://github.com/xenia-canary/xenia-canary/wiki/FAQ");
+  LaunchWebBrowser("https://github.com/has207/xenia-edge#faq");
 }
 
 void EmulatorWindow::ShowBuildCommit() {
@@ -4574,6 +4627,15 @@ bool EmulatorWindow::SpawnEmulatorProcess(
     if (!slot_bindings.empty()) {
       child_args.push_back("--slot_bindings_passthrough=" + slot_bindings);
     }
+  }
+  if (!cvars::microphone.empty()) {
+    child_args.push_back("--microphone=" + cvars::microphone);
+  }
+  if (!cvars::headset_microphone.empty()) {
+    child_args.push_back("--headset_microphone=" + cvars::headset_microphone);
+  }
+  if (!cvars::camera.empty()) {
+    child_args.push_back("--camera=" + cvars::camera);
   }
   if (!target.empty()) {
     child_args.push_back(target);

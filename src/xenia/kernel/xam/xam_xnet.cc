@@ -259,7 +259,7 @@ std::unique_ptr<net::secure::PacketTransport> OpenTransport(
 
 // Adds the instances in this console's Live sessions and network_test_room to
 // |lan| unless there are no relays or the STUN server doesn't parse. Sessions
-// are listed under |title_id| for copies of the title with |lan_key|.
+// are listed under |title_id|, sealed with it and with |lan_key|.
 std::unique_ptr<net::secure::PacketTransport> AddInternet(
     KernelState* kernel_state,
     std::unique_ptr<net::secure::PacketTransport> lan, uint32_t title_id,
@@ -303,6 +303,9 @@ std::unique_ptr<net::secure::PacketTransport> AddInternet(
   config.upnp = cvars::network_upnp;
   config.relays_reached = [kernel_state] {
     ShowLiveToast(kernel_state, "Relay Connected");
+  };
+  config.warned = [kernel_state](std::string text) {
+    ShowLiveToast(kernel_state, std::move(text));
   };
   return net::OpenInternetTransport(std::move(lan), std::move(config));
 }
